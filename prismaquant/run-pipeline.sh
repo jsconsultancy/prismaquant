@@ -826,6 +826,9 @@ PY
 
     VALIDATION_JSON="${WORK_DIR}/artifacts/validated_frontier_kl.json"
     VALIDATED_ASSIGNMENT_COUNT=$(( ${#VALIDATED_ASSIGNMENT_ARGS[@]} / 2 ))
+    if [[ -f "$VALIDATION_JSON" ]]; then
+      echo "[pipeline] [4/4] validated frontier KL exists, skipping measurement"
+    else
     echo "[pipeline] [4/4] measuring real KL for ${VALIDATED_ASSIGNMENT_COUNT} Pareto assignments ..."
     python3 -m prismaquant.validate_assignments_kl \
       --model "$MODEL_PATH" \
@@ -854,6 +857,7 @@ PY
       --production-cache-prefetch "$PRODUCTION_CACHE_PREFETCH" \
       --production-cache-prefetch-workers "$PRODUCTION_CACHE_PREFETCH_WORKERS" \
       2>&1 | tee "${WORK_DIR}/logs/validated_frontier_kl.log"
+    fi
 
     echo "[pipeline] [4/4] selecting measured frontier point ..."
     python3 -m prismaquant.select_validated_frontier \

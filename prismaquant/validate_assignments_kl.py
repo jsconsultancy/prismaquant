@@ -896,7 +896,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
 
         results = []
+        # Per-candidate checkpoint: a multi-hour 8-candidate measurement
+        # must not lose finished work to a mid-run abort (post-mortem
+        # 2026-06-12: five measured candidates lost twice to memory
+        # incidents because the JSON was only written at the very end).
+        partial_path = Path(str(args.output) + ".partial.json") if args.output else None
+        done_results: dict[str, dict] = {}
+        if partial_path is not None and partial_path.is_file():
+            try:
+                done_results = {
+                    str(r["label"]): r
+                    for r in json.loads(partial_path.read_text())["results"]
+                }
+                if done_results:
+                    print(
+                        f"[validate-kl] resume: {len(done_results)} candidates "
+                        "already measured; skipping them",
+                        flush=True,
+                    )
+            except (ValueError, KeyError, TypeError) as e:
+                print(
+                    f"[validate-kl] resume: ignoring unreadable partial ({e})",
+                    flush=True,
+                )
+                done_results = {}
+
         for label, assignment, path in assignments:
+            if label in done_results:
+                results.append(done_results[label])
+                print(f"[validate-kl] {label}: resumed from checkpoint", flush=True)
+                continue
             torch.cuda.empty_cache() if torch.cuda.is_available() else None
             prefetch_stats = None
             if (
@@ -1026,6 +1055,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"changed={changed} counts={counts}",
                 flush=True,
             )
+            if partial_path is not None:
+                tmp = partial_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"results": results}))
+                tmp.replace(partial_path)
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1068,6 +1101,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(out, indent=2) + "\n")
         print(f"[validate-kl] wrote {output}", flush=True)
+        if partial_path is not None:
+            partial_path.unlink(missing_ok=True)
     finally:
         if cleanup:
             shutil.rmtree(cleanup, ignore_errors=True)
