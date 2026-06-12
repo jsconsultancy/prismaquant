@@ -1,0 +1,22 @@
+# DGX operational scripts — MXFP6 Tier-1 bridge (2026-06-12)
+
+Source-of-truth copies of the scripts that ran the MXFP6 bridge work on the
+DGX Spark. The Windows checkout is the repository; these execute on the DGX
+(paths below are where they live/ran there). Pair with the patch overlay in
+`vllm_patches/mxfp6/` and the `running-prismaquant` launch discipline
+(prod stop + full headroom + dead-man armed only AFTER the pq-container
+exists).
+
+| Script | DGX path | Purpose |
+|---|---|---|
+| `verify_quark_reference.py` | `/home/jason/dq-runs/mxfp6/` | Byte-parity evidence: exporter pack/unpack/dequant vs amd-quark 0.11.2 verbatim `Pack_fp6` (AST-extracted — quark's package `__init__` is unimportable under torch 2.11). Generated the golden vectors checked into the suite. Run inside the eugr image with the fork mounted at `/repo` and `pip install --no-deps amd-quark`. |
+| `cpu_integration_check.py` | `/home/jason/dq-runs/mxfp6/` | CPU check in the DERIVED image: CT scheme dispatch → create_weights → load → dequant parity → GEMM parity + variant-guard failure path (dense Linear scheme). |
+| `moe_cpu_check.py` | `/home/jason/dq-runs/mxfp6/` | CPU check in the DERIVED image: MoE method create_weights shapes vs exporter packed-expert bytes + dequant parity (backend oracle stubbed; GPU serve exercises the real one). |
+| `launch-mxfp6smoke.sh` | `/home/jason/dq-runs/` | 0.8B E2E smoke pipeline launch (Qwen3.5-0.8B, FORMATS=MXFP6_E3M2,BF16, TARGET_BITS=6.5). |
+| `serve_smoke.sh` | `/home/jason/dq-runs/mxfp6/` | Serves the 0.8B smoke export on :8083 in the derived image. |
+| `launch-qwopus-mxfp6.sh` | `/home/jason/dq-runs/` | Qwopus3.6-35B-A3B MXFP6 production-quality run (FORMATS=MXFP6_E3M2,MXFP6_E2M3,MXFP8_E4M3,BF16, TARGET_BITS=6.4, TARGET_PROFILE=vllm_packed_moe_mxfp6, probe + MXFP8 render-cache hardlinked from the v2 run dir). |
+| `candidate-bench-mxfp6.sh` | `/home/jason/` | `candidate-bench.sh` variant: serves the candidate in the DERIVED image (`dgx-vllm-eugr-nightly-mxfp6:latest`) and does NOT restart production on exit. Same battery: tool_test.py 6-case + vllm_bench.py TPS/MTP. |
+
+Sync direction: edit here, push with the standard tar-over-ssh loop (or scp a
+single file). Anything authored ad hoc on the DGX must be copied back here in
+the same session.
