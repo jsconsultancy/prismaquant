@@ -191,7 +191,23 @@ export PRISMAQUANT_FISHER_OUTPUT_MSE_ALLOCATOR=0
 : "${VALIDATED_DISABLE_FROZEN_WEIGHT_CACHE:=0}"
 
 PROBE_PATH="${WORK_DIR}/artifacts/probe.pkl"
+RENDER_STREAM_DIR=""
 case "$COST_MODE" in
+  production-render-stream)
+    # Streamed render: the cost stage renders production-faithful weights
+    # per Linear (bounded memory, no full-model load) and persists them;
+    # allocator costs come straight from those production-render scores
+    # and the validated frontier cache is assembled from the saved .pt
+    # files.  This is the only mode that fits sources whose full
+    # materialization exceeds host RAM (e.g. 72 GB BF16 35B on a 121 GB
+    # unified-memory host — see memory_preflight post-mortem 2026-06-12).
+    BASE_COST_PATH="${WORK_DIR}/artifacts/cost_baseline.pkl"
+    COST_PATH="${WORK_DIR}/artifacts/cost.pkl"
+    RENDER_STREAM_DIR="${WORK_DIR}/artifacts/production_render_stream_cache"
+    PRODUCTION_RENDER_COST_CACHE_PATH=""
+    PRODUCTION_RENDER_COST_CACHE_DIR=""
+    PRODUCTION_RENDER_COST_TAIL_QNAMES=""
+    ;;
   local)
     BASE_COST_PATH="${WORK_DIR}/artifacts/cost.pkl"
     COST_PATH="${BASE_COST_PATH}"
@@ -218,7 +234,7 @@ case "$COST_MODE" in
     PRODUCTION_RENDER_COST_TAIL_QNAMES="${WORK_DIR}/artifacts/production_render_score_tail_qnames.txt"
     ;;
   *)
-    echo "[pipeline] ERROR: COST_MODE must be local, production-render-score, or production-render-staged" >&2
+    echo "[pipeline] ERROR: COST_MODE must be local, production-render-score, production-render-staged, or production-render-stream" >&2
     exit 2
     ;;
 esac
@@ -392,8 +408,14 @@ fi
 
 # -----------------------------------------------------------------------
 # 2. Cost measurement (per-(Linear, format) measured RTN error,
-#    body + MTP in one pass)
+#    body + MTP in one pass).  In production-render-stream mode the same
+#    pass renders production-faithful weights (GPTQ + joint NVFP4 globals)
+#    and persists them for the frontier cache — no full-model load ever.
 # -----------------------------------------------------------------------
+COST_RENDER_ARGS=()
+if [[ "$COST_MODE" == "production-render-stream" ]]; then
+  COST_RENDER_ARGS=(--render-path production --render-save-dir "$RENDER_STREAM_DIR")
+fi
 if [[ ! -f "${BASE_COST_PATH}" ]]; then
   echo "[pipeline] [2/4] measuring per-(layer, format) cost ..."
   python3 -m prismaquant.incremental_measure_quant_cost \
@@ -410,6 +432,7 @@ if [[ ! -f "${BASE_COST_PATH}" ]]; then
     --no-include-lm-head \
     --swap-grow-limit-mb "${SWAP_GROW_LIMIT_MB:-2048}" \
     "${COST_H_DETAIL_ARGS[@]}" \
+    "${COST_RENDER_ARGS[@]}" \
     2>&1 | tee "${WORK_DIR}/logs/cost.log"
 else
   if [[ "${#COST_H_DETAIL_ARGS[@]}" -gt 0 ]]; then
@@ -459,6 +482,15 @@ PY
 fi
 # Fisher output-MSE allocator cost-status check removed; the archive guard
 # at the top of this file errors out before reaching here if the var is set.
+
+if [[ "$COST_MODE" == "production-render-stream" ]]; then
+  if [[ ! -f "$COST_PATH" ]]; then
+    echo "[pipeline] [2c/4] streamed production-render scores are the allocator cost; copying baseline ..."
+    cp "$BASE_COST_PATH" "$COST_PATH"
+  else
+    echo "[pipeline] [2c/4] allocator cost exists, skipping"
+  fi
+fi
 
 if [[ "$COST_MODE" == "production-render-score" || "$COST_MODE" == "production-render" ]]; then
   if [[ ! -f "$PRODUCTION_RENDER_COST_CACHE_PATH" ]]; then
@@ -714,8 +746,20 @@ PY
     fi
     PROD_CACHE_DIR="${PROD_CACHE_DIR}_frontier"
     PROD_CACHE_RAW="${WORK_DIR}/artifacts/production_weight_cache${LEVER_CACHE_TAG}_frontier_raw.pkl"
+    if [[ "$COST_MODE" == "production-render-stream" ]]; then
+      # The streamed cost stage already rendered + persisted every
+      # (Linear, format); the frontier cache is assembled from those
+      # files with zero model load.
+      PROD_CACHE_DIR="$RENDER_STREAM_DIR"
+    fi
     if [[ ! -f "$PROD_CACHE_RAW" ]]; then
-      if [[ "${PRODUCTION_CACHE_UNION:-0}" == "1" ]]; then
+      if [[ "$COST_MODE" == "production-render-stream" ]]; then
+        echo "[pipeline] [4/4] assembling production cache from streamed renders ..."
+        python3 -m prismaquant.assemble_production_cache \
+          --cache-dir "$RENDER_STREAM_DIR" \
+          --output "$PROD_CACHE_RAW" \
+          2>&1 | tee "${WORK_DIR}/logs/production_cache_frontier.log"
+      elif [[ "${PRODUCTION_CACHE_UNION:-0}" == "1" ]]; then
         # Smart-union render: only render FP8_DYNAMIC fallbacks for Linears
         # whose NVFP4 output_mse is above the threshold percentile. Same
         # cache layout as format-menu, just fewer entries.
