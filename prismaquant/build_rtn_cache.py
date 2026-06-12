@@ -457,6 +457,12 @@ def main():
 
     t_start = time.time()
 
+    # Full-model materialization below — refuse in seconds rather than be
+    # OOM-killed minutes into the weight load (see memory_preflight docs).
+    from prismaquant.memory_preflight import check_full_load
+
+    check_full_load(args.model, stage="build_rtn_cache")
+
     staged, cleanup = stage_multimodal(args.model)
     try:
         from transformers import AutoModelForCausalLM, AutoTokenizer

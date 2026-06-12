@@ -224,6 +224,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             flush=True,
         )
 
+    # Full-model materialization below — refuse in seconds rather than be
+    # OOM-killed minutes into the weight load (see memory_preflight docs).
+    from prismaquant.memory_preflight import check_full_load
+
+    check_full_load(args.model, stage="build_production_cache")
+
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     output_path = Path(args.output)
