@@ -72,5 +72,7 @@ if [ "$ready" = "1" ]; then
   python3 tool_test.py --base http://127.0.0.1:8083/v1 --model "$SERVED" --out "results/tools_${LABEL}.json" | tail -8
   echo "[cand] throughput bench:"
   python3 vllm_bench.py --base http://127.0.0.1:8083/v1 --model "$SERVED" --label "$LABEL" --out "results/bench_${LABEL}.json" 2>&1 | tail -3
+  echo "[cand] tier3 dispatch evidence:"
+  docker logs vllm-cand 2>&1 | grep -m2 "TIER3 grouped" || echo "  NO TIER3 DISPATCH OBSERVED"
 fi
 echo "[cand] $LABEL done $(date)"

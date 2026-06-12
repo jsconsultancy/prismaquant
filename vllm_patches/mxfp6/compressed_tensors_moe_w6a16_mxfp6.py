@@ -76,8 +76,15 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
         # path, so enabling Tier-3 implies the Tier-2 wiring.
         self.tier3 = _tier3_enabled()
         self.tier2 = _tier2_enabled() or self.tier3
+        # Below this token count the Tier-2 Triton path wins: the grouped
+        # GEMM pads every active expert to 128 rows, so with E=256/top_k=8
+        # the padding swamps real work until ~64 real rows per expert
+        # (M ~ 2048). Measured 2026-06-13: threshold 256 cost -7.7% conc-4
+        # TPS on p506mix; M1 spike shows ~4x over Tier-2 at 16k-token
+        # chunks. Also keeps every CUDA-graph-captured batch (<=256) on the
+        # bit-exact W6A16 path.
         self.tier3_min_tokens = int(
-            os.environ.get(_TIER3_MIN_TOKENS_ENV, "256")
+            os.environ.get(_TIER3_MIN_TOKENS_ENV, "2048")
         )
         if self.tier3:
             if variant != "fp6_e2m3":
