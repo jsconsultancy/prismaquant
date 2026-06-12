@@ -136,3 +136,29 @@ Operational note: the first smoke attempt ran beside the live prod stack
 the box hit memory exhaustion and needed a reboot. Rule reaffirmed: ALWAYS
 use the documented prod stop + dead-man + full-headroom procedure for
 pipeline runs, regardless of model size.
+
+### Qwopus3.6-35B-A3B MXFP6 results (closing the bridge evaluation)
+
+Full-scale run through the bridge (third attempt; two real defects found
+and fixed on the way: the vllm_packed_moe profile whitelist required the
+new `vllm_packed_moe_mxfp6` profile, and the build-cache coverage gate
+needed the a06e91f visual exemption):
+
+- Artifact: 31 GB @ 6.300 bpp achieved (target 6.4) — 78 expert groups
+  MXFP6_E2M3, 2 MXFP8_E4M3, 2 BF16, visual NVFP4, MTP BF16.
+- Bench (derived image, kv fp8, MTP k=3): **tools 6/6, MTP acceptance
+  69.7%, TPS 48.4/81.9/132.0** @ conc 1/4/8.
+- Same-day baselines: PQ-5.06 → tools 6/6, MTP 67.2%, 65.0/152.3/251.2;
+  BF16 → 49.5/88.2/128.3.
+- Reading: at +1.24 bpp over PQ-5.06, MXFP6_E2M3 experts track the BF16
+  model more closely (MTP acceptance +2.5 pts, the highest of any
+  artifact measured on this stack) while running at BF16 speed through
+  the Tier-1 dequant. Memory residency is the cost: BF16-sized at serve.
+- Ops: the first serve attempt died to worker OOM from int64 dequant
+  transients — fixed by the chunked int32 bit-decode (f8e4f65); serve
+  with gpu-mem-util ≤ 0.78 on the 121 GB box.
+- Open follow-up (proposed, not yet run): production-shape menu
+  `NVFP4,MXFP6_E2M3,MXFP8_E4M3,BF16` at TARGET_BITS=5.06 — lets MXFP6
+  displace MXFP8 as the escalation tier at parity bpp with the shipped
+  artifact; probe + all render caches already exist, so it is an
+  allocator+recache+export-only run.
