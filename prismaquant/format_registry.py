@@ -34,6 +34,7 @@ from prismaquant.fp8_dynamic import (
 )
 from prismaquant.mx_formats import (
     e8m0_to_scale,
+    fp6_decode_table,
     mxfp8_e4m3_activation_qdq_vllm,
     mxfp8_e4m3_weight_qdq,
 )
@@ -310,23 +311,16 @@ def _e2m1_codebook() -> torch.Tensor:
 
 
 def _e3m2_codebook() -> torch.Tensor:
-    # 6-bit FP e3m2: 1s + 3 exp + 2 mantissa. 64 codes.
-    codes = set([0.0])
-    for exp in range(8):
-        for m in range(4):
-            val = (1 + m / 4) * (2 ** (exp - 3))
-            codes.add(+val); codes.add(-val)
-    return torch.tensor(sorted(codes), dtype=torch.float32)
+    # 6-bit FP e3m2: 1s + 3 exp + 2 mantissa. 64 codes, ±28 max, SUBNORMALS
+    # at exp == 0 — sourced from the shared consumer-pinned decode table
+    # (amd-quark `Pack_fp6` semantics, used by vLLM `mxfp6_utils`).
+    return torch.unique(fp6_decode_table("fp6_e3m2"))
 
 
 def _e2m3_codebook() -> torch.Tensor:
-    # 6-bit FP e2m3: 1s + 2 exp + 3 mantissa. 64 codes.
-    codes = set([0.0])
-    for exp in range(4):
-        for m in range(8):
-            val = (1 + m / 8) * (2 ** (exp - 1))
-            codes.add(+val); codes.add(-val)
-    return torch.tensor(sorted(codes), dtype=torch.float32)
+    # 6-bit FP e2m3: 1s + 2 exp + 3 mantissa. 64 codes, ±7.5 max, SUBNORMALS
+    # at exp == 0 — sourced from the shared consumer-pinned decode table.
+    return torch.unique(fp6_decode_table("fp6_e2m3"))
 
 
 def _e4m3_codebook() -> torch.Tensor:

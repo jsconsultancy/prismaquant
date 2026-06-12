@@ -41,8 +41,11 @@ from prismaquant.export_native_compressed import (
     pack_fp4_indices,
     quantize_dequantize_fp8_dynamic,
     quantize_dequantize_fp8_dynamic_packed,
+    pack_fp6_codes,
     quantize_dequantize_mxfp4,
     quantize_dequantize_mxfp4_packed,
+    quantize_dequantize_mxfp6,
+    quantize_dequantize_mxfp6_packed,
     quantize_dequantize_mxfp8,
     quantize_dequantize_mxfp8_packed,
     quantize_dequantize_nvfp4,
@@ -480,6 +483,53 @@ def _mxfp8_served_dequantize(weight_fp8, weight_scale_e8m0, group_size=32):
     return weight_fp8.float() * scale.repeat_interleave(group_size, dim=1)
 
 
+_FP6_TEST_EM_BITS = {"MXFP6_E3M2": (3, 2), "MXFP6_E2M3": (2, 3)}
+
+
+def _fp6_test_decode_table(fmt: str) -> torch.Tensor:
+    """Independent consumer-reference decode of all 64 fp6 codes.
+
+    Mirrors amd-quark `Pack_fp6.unpack` bit semantics (the implementation
+    behind vLLM `mxfp6_utils.dequant_mxfp6`): IEEE-style minifloat
+    `s | e | m`, bias `2**(e_bits-1) - 1`, subnormals at e == 0.
+    Reimplemented here on purpose — do NOT import from prismaquant.
+    """
+    e_bits, m_bits = _FP6_TEST_EM_BITS[fmt]
+    bias = (1 << (e_bits - 1)) - 1
+    vals = []
+    for code in range(64):
+        sign = -1.0 if (code >> 5) & 1 else 1.0
+        e = (code >> m_bits) & ((1 << e_bits) - 1)
+        m = code & ((1 << m_bits) - 1)
+        if e == 0:
+            mag = (m / (1 << m_bits)) * 2.0 ** (1 - bias)
+        else:
+            mag = (1.0 + m / (1 << m_bits)) * 2.0 ** (e - bias)
+        vals.append(sign * mag)
+    return torch.tensor(vals, dtype=torch.float32)
+
+
+def _fp6_test_unpack_codes(packed: torch.Tensor) -> torch.Tensor:
+    """Independent unpack of quark's Pack_fp6 3-byte layout (consumer ref)."""
+    trips = packed.reshape(*packed.shape[:-1], -1, 3).to(torch.int16)
+    b_low, b_mid, b_high = trips[..., 0], trips[..., 1], trips[..., 2]
+    v0 = b_low & 0x3F
+    v1 = ((b_mid & 0x0F) << 2) | (b_low >> 6)
+    v2 = ((b_high & 0x03) << 4) | (b_mid >> 4)
+    v3 = b_high >> 2
+    codes = torch.stack((v0, v1, v2, v3), dim=-1).to(torch.uint8)
+    return codes.reshape(*packed.shape[:-1], packed.shape[-1] // 3 * 4)
+
+
+def _mxfp6_served_dequantize(weight_packed, weight_scale_e8m0, fmt,
+                             group_size=32):
+    """Reconstruct MXFP6 exactly as vLLM mxfp6_utils/amd-quark serves it."""
+    codes = _fp6_test_unpack_codes(weight_packed).long()
+    vals = _fp6_test_decode_table(fmt)[codes]
+    scale = torch.pow(2.0, weight_scale_e8m0.to(torch.float32) - 127.0)
+    return vals * scale.repeat_interleave(group_size, dim=1)
+
+
 class TestRoundTrip(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(0)
@@ -530,6 +580,11 @@ class TestRoundTrip(unittest.TestCase):
             "NVFP4",
             "NVFP4A16",
             "MXFP4",
+            # MXFP6 serves through the Tier-1 dequant bridge (fork-derived
+            # vLLM image, vllm_patches/mxfp6); bytes reconciled against the
+            # amd-quark/vLLM mxfp6_utils consumer decode below.
+            "MXFP6_E3M2",
+            "MXFP6_E2M3",
             "MXFP8_E4M3",
             "MXFP8_E5M2",
             "MXFP8A16",
@@ -539,8 +594,6 @@ class TestRoundTrip(unittest.TestCase):
             "FP8_SOURCE",
         }
         explicit_gaps = {
-            "MXFP6_E3M2": "no vLLM/compressed-tensors served export path is wired yet",
-            "MXFP6_E2M3": "no vLLM/compressed-tensors served export path is wired yet",
             "INT8_W8A16": "registered allocator research format; no native exporter metadata path",
             "INT4_W4A16_g128": "registered allocator research format; no native exporter metadata path",
         }
@@ -553,7 +606,21 @@ class TestRoundTrip(unittest.TestCase):
             enc._NVFP4_SCALE_RULE = enc.NVFP4_SCALE_RULE_STATIC_6
             for fmt in sorted(fr.REGISTRY):
                 with self.subTest(fmt=fmt):
-                    if fmt in {"MXFP6_E3M2", "MXFP6_E2M3", "INT8_W8A16", "INT4_W4A16_g128"}:
+                    if fmt in {"INT8_W8A16", "INT4_W4A16_g128"}:
+                        continue
+
+                    if fmt in {"MXFP6_E3M2", "MXFP6_E2M3"}:
+                        wp, ws = quantize_dequantize_mxfp6(W, fmt)
+                        served = _mxfp6_served_dequantize(wp, ws, fmt)
+                        rendered = fr._rtn_fp_codebook(
+                            W,
+                            fr._CODEBOOKS[fr.REGISTRY[fmt].weight_element_dtype],
+                            32,
+                            mx_scale=True,
+                        )
+                        torch.testing.assert_close(
+                            rendered, served, rtol=0.0, atol=0.0,
+                        )
                         continue
 
                     if fmt in {"NVFP4", "NVFP4A16"}:
@@ -2942,3 +3009,187 @@ class TestActivationAwarePasses(unittest.TestCase):
                 os.environ["PRISMAQUANT_DO_NO_HARM"] = saved_dnh
 
         self.assertEqual(calls, ["gptq", "scale_sweep"])
+
+
+class TestMxfp6Export(unittest.TestCase):
+    """Pinning tests for the MXFP6 Tier-1 export path (audit policy:
+    stored bytes must reconcile with the consumer's reference dequant —
+    here the amd-quark/vLLM mxfp6_utils bit semantics reimplemented
+    independently at the top of this file)."""
+
+    def setUp(self):
+        torch.manual_seed(0)
+
+    def test_pack_fp6_codes_matches_quark_layout(self):
+        codes = torch.arange(64, dtype=torch.uint8).reshape(2, 32)
+        packed = pack_fp6_codes(codes)
+        self.assertEqual(packed.dtype, torch.uint8)
+        self.assertEqual(tuple(packed.shape), (2, 24))
+        self.assertTrue(torch.equal(_fp6_test_unpack_codes(packed), codes))
+        # Hand-computed quadruple: [v0,v1,v2,v3]=[1,32,21,63] →
+        # word=(63<<18)|(21<<12)|(32<<6)|1, stored [w&FF,(w>>8)&FF,(w>>16)&FF].
+        quad = torch.tensor([[0b000001, 0b100000, 0b010101, 0b111111]],
+                            dtype=torch.uint8)
+        expected = torch.tensor([[0b00000001, 0b01011000, 0b11111101]],
+                                dtype=torch.uint8)
+        self.assertTrue(torch.equal(pack_fp6_codes(quad), expected))
+
+    def test_mxfp6_2d_layout_and_served_dequant_matches_renderer(self):
+        W = torch.randn(8, 128) * 1.75
+        for fmt in ("MXFP6_E3M2", "MXFP6_E2M3"):
+            with self.subTest(fmt=fmt):
+                wp, ws = quantize_dequantize_mxfp6(W, fmt)
+                self.assertEqual(wp.dtype, torch.uint8)
+                self.assertEqual(ws.dtype, torch.uint8)
+                self.assertEqual(tuple(wp.shape), (8, 96))
+                self.assertEqual(tuple(ws.shape), (8, 4))
+                served = _mxfp6_served_dequantize(wp, ws, fmt)
+                rendered = fr._rtn_fp_codebook(
+                    W,
+                    fr._CODEBOOKS[fr.REGISTRY[fmt].weight_element_dtype],
+                    32,
+                    mx_scale=True,
+                )
+                torch.testing.assert_close(rendered, served,
+                                           rtol=0.0, atol=0.0)
+
+    def test_mxfp6_variants_disagree_on_bytes(self):
+        W = torch.randn(4, 64)
+        wp3, _ = quantize_dequantize_mxfp6(W, "MXFP6_E3M2")
+        wp2, _ = quantize_dequantize_mxfp6(W, "MXFP6_E2M3")
+        self.assertFalse(torch.equal(wp3, wp2))
+
+    def test_mxfp6_scale_bytes_match_renderer_snap_rule(self):
+        W = torch.randn(4, 64) * 3.0
+        for fmt, cmax in (("MXFP6_E3M2", 28.0), ("MXFP6_E2M3", 7.5)):
+            with self.subTest(fmt=fmt):
+                _, ws = quantize_dequantize_mxfp6(W, fmt)
+                grouped = W.reshape(4, 2, 32)
+                max_abs = grouped.abs().amax(dim=-1).clamp_min(1e-8)
+                snapped = fr._snap_scale_e8m0(
+                    max_abs / cmax,
+                    element_max=torch.tensor(cmax, dtype=torch.float32),
+                )
+                stored = torch.pow(2.0, ws.float() - 127.0)
+                torch.testing.assert_close(stored, snapped,
+                                           rtol=0.0, atol=0.0)
+
+    def test_mxfp6_all_zero_group_is_all_zero_bytes(self):
+        W = torch.zeros(2, 32)
+        for fmt in ("MXFP6_E3M2", "MXFP6_E2M3"):
+            with self.subTest(fmt=fmt):
+                wp, ws = quantize_dequantize_mxfp6(W, fmt)
+                self.assertTrue(torch.equal(
+                    wp, torch.zeros(2, 24, dtype=torch.uint8)))
+                served = _mxfp6_served_dequantize(wp, ws, fmt)
+                self.assertTrue(torch.equal(served, W))
+
+    def test_quantize_2d_and_3d_packed_mxfp6(self):
+        W = torch.randn(8, 64)
+        out = _quantize_2d(W, "MXFP6_E3M2")
+        self.assertEqual(set(out), {"weight_packed", "weight_scale"})
+        self.assertEqual(tuple(out["weight_packed"].shape), (8, 48))
+        self.assertEqual(tuple(out["weight_scale"].shape), (8, 2))
+        E = torch.randn(3, 8, 64)
+        out3 = _quantize_3d_packed(E, "MXFP6_E2M3")
+        self.assertEqual(set(out3), {"weight_packed", "weight_scale"})
+        self.assertEqual(tuple(out3["weight_packed"].shape), (3, 8, 48))
+        self.assertEqual(tuple(out3["weight_scale"].shape), (3, 8, 2))
+        # Per-expert independence: expert 0 packed alone must equal its
+        # slice from the batched pack.
+        single = quantize_dequantize_mxfp6(E[0], "MXFP6_E2M3")
+        self.assertTrue(torch.equal(out3["weight_packed"][0], single[0]))
+        self.assertTrue(torch.equal(out3["weight_scale"][0], single[1]))
+
+    def test_mxfp6_scheme_dicts_parse_with_compressed_tensors(self):
+        from compressed_tensors.quantization import QuantizationArgs
+        seen_formats = set()
+        for fmt in ("MXFP6_E3M2", "MXFP6_E2M3"):
+            with self.subTest(fmt=fmt):
+                scheme = enc.FORMAT_SCHEME[fmt]
+                seen_formats.add(scheme["format"])
+                self.assertNotIn(
+                    "input_activations", scheme,
+                    "MXFP6 Tier-1 is W6A16; an input_activations entry "
+                    "would make vLLM look for an activation scheme",
+                )
+                args = QuantizationArgs.model_validate(scheme["weights"])
+                self.assertEqual(args.num_bits, 6)
+                self.assertEqual(str(getattr(args.type, "value", args.type)),
+                                 "float")
+                self.assertEqual(
+                    str(getattr(args.strategy, "value", args.strategy)),
+                    "group")
+                self.assertEqual(args.group_size, 32)
+                self.assertTrue(args.symmetric)
+                self.assertEqual(args.scale_dtype, torch.uint8)
+        # The two fp6 element variants MUST be distinguishable from the
+        # config alone — QuantizationArgs has no e/m split, so the
+        # per-group `format` string carries the variant.
+        self.assertEqual(len(seen_formats), 2)
+        for f in seen_formats:
+            self.assertTrue(f.startswith("mxfp6-"), f)
+            self.assertTrue(f.endswith("-pack-quantized"), f)
+
+    def test_build_quantization_config_mxfp6_group(self):
+        qc = build_quantization_config(
+            {
+                "model.layers.0.self_attn.q_proj": "MXFP6_E3M2",
+                "model.layers.0.mlp.gate_proj": "BF16",
+            },
+            set(),
+        )
+        self.assertEqual(qc["format"], "mixed-precision")
+        groups = list(qc["config_groups"].values())
+        self.assertEqual(len(groups), 1)
+        g = groups[0]
+        self.assertEqual(g["format"], "mxfp6-e3m2-pack-quantized")
+        self.assertEqual(g["weights"]["num_bits"], 6)
+        # `_build_target_list` may collapse explicit names into anchored
+        # regexes — accept a target the way vLLM's find_matched_target does.
+        import re as _re
+        name = "model.layers.0.self_attn.q_proj"
+        self.assertTrue(
+            any(
+                t == name
+                or (t.startswith("re:") and _re.fullmatch(t[3:], name))
+                for t in g["targets"]
+            ),
+            g["targets"],
+        )
+        self.assertIn("model.layers.0.mlp.gate_proj", qc["ignore"])
+
+
+# Golden bytes generated on the DGX (2026-06-12) by
+# /home/jason/dq-runs/mxfp6/verify_quark_reference.py: the exporter's packed
+# bytes and E8M0 scales were byte-identical to amd-quark 0.11.2's verbatim
+# `Pack_fp6` pack/unpack and to the vLLM `mxfp6_utils.dequant_mxfp6`-style
+# dequant (max|diff| = 0.0). Pinning them here keeps the consumer contract
+# enforced without a quark dependency in the suite.
+_MXFP6_QUARK_GOLDEN = {
+    "MXFP6_E3M2": (
+        "b774e96d54df179dcf16f6607accc58e85d9efbbcb7c95e7e9e874587dd77ab6"
+        "e1304c412e2cca3e1e5f1a30f3992c5b8c435bf95ed77736b5b68c57bd54452c"
+        "be61b26b61774369f485e18c385312976f543be5785c29355d55779653731565",
+        "7c7c7c7c",
+    ),
+    "MXFP6_E2M3": (
+        "ade1cc63a1ba4f1a9f0b44447579954303b1e3789bf832cf213064cfdaaab354"
+        "c12489102309983c5c3e1570e2916932c28036b29daaae7488ad0927b99114e2"
+        "6b41e6c840ed804c6903c5027026c6255bc878c471a90429aa286d2423a75244",
+        "7e7e7e7e",
+    ),
+}
+
+
+class TestMxfp6QuarkGolden(unittest.TestCase):
+    def test_mxfp6_golden_bytes_pinned_to_quark_reference(self):
+        for fmt, (packed_hex, scale_hex) in _MXFP6_QUARK_GOLDEN.items():
+            with self.subTest(fmt=fmt):
+                torch.manual_seed(7)
+                W = torch.randn(2, 64, dtype=torch.float32)
+                wp, ws = quantize_dequantize_mxfp6(W, fmt)
+                self.assertEqual(
+                    wp.flatten().numpy().tobytes().hex(), packed_hex)
+                self.assertEqual(
+                    ws.flatten().numpy().tobytes().hex(), scale_hex)

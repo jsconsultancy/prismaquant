@@ -222,3 +222,43 @@ def test_mxfp8_activation_quantizer_uses_e4m3_range():
     raw_amax_mse = torch.mean((raw_amax_reference.float() - x) ** 2)
 
     assert corrected_mse < raw_amax_mse * 0.01
+
+
+def _fp6_consumer_reference_values(e_bits: int, m_bits: int) -> list[float]:
+    """Decode all 64 fp6 codes with the consumer bit semantics.
+
+    Reference: amd-quark `Pack_fp6.unpack` (the implementation behind vLLM's
+    `mxfp6_utils.dequant_mxfp6`) reconstructs each 6-bit code as
+    `s | e(e_bits) | m(m_bits)` IEEE-style minifloat with bias
+    `2**(e_bits-1) - 1` and SUBNORMALS at e == 0 — it shifts the code into an
+    fp32 word and rescales by `2**(127 - bias)`, which maps e == 0 onto fp32
+    subnormal semantics exactly.
+    """
+    bias = (1 << (e_bits - 1)) - 1
+    values = {0.0}
+    for code in range(64):
+        sign = -1.0 if (code >> 5) & 1 else 1.0
+        e = (code >> m_bits) & ((1 << e_bits) - 1)
+        m = code & ((1 << m_bits) - 1)
+        if e == 0:
+            mag = (m / (1 << m_bits)) * 2.0 ** (1 - bias)
+        else:
+            mag = (1.0 + m / (1 << m_bits)) * 2.0 ** (e - bias)
+        values.add(sign * mag)
+    return sorted(values)
+
+
+def test_fp6_codebooks_match_consumer_bit_decode():
+    for name, (e_bits, m_bits) in (
+        ("fp6_e3m2", (3, 2)),
+        ("fp6_e2m3", (2, 3)),
+    ):
+        expected = torch.tensor(
+            _fp6_consumer_reference_values(e_bits, m_bits),
+            dtype=torch.float32,
+        )
+        got = fr._CODEBOOKS[name]
+        assert torch.equal(got, expected), (
+            f"{name}: codebook diverges from consumer fp6 decode "
+            f"(subnormals at e==0)\n got={got.tolist()}\n exp={expected.tolist()}"
+        )
