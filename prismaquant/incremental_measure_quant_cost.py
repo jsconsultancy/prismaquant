@@ -133,6 +133,7 @@ def _expected_cost_shard_meta(*,
                               h_detail_dir: str | None,
                               formats: list[str],
                               render_path: str = "registry",
+                              render_save_dir=None,
                               n_linears_expected: int = 0) -> dict[str, Any]:
     meta = {
         "model": model,
@@ -148,6 +149,12 @@ def _expected_cost_shard_meta(*,
     }
     if render_path != "registry":
         meta["render_path"] = render_path
+    if render_save_dir:
+        # Save-mode shards persist rendered .pt weights + joint NVFP4
+        # globals; a score-only shard pickle must NOT satisfy a save-mode
+        # resume (its renders were never written and its scores used
+        # per-Linear globals).
+        meta["render_save"] = True
     return meta
 
 
@@ -211,6 +218,7 @@ def _run_cost_measurement(
     log_prefix: str,
     profile=None,
     render_path: str = "registry",
+    render_save_dir=None,
 ) -> dict:
     chosen_mode = mode
     if chosen_mode == "auto":
@@ -219,6 +227,11 @@ def _run_cost_measurement(
     print(f"{log_prefix} mode={chosen_mode} render_path={render_path} "
           f"targets={len(target_names)}", flush=True)
 
+    if render_save_dir is not None and render_path != "production":
+        raise ValueError(
+            "--render-save-dir requires --render-path production "
+            "(registry RTN renders are not production-faithful cache entries)"
+        )
     if render_path == "production":
         results = _measure_production_render_dense(
             module,
@@ -230,6 +243,7 @@ def _run_cost_measurement(
             h_detail=h_detail,
             profile=profile,
             log_prefix=log_prefix,
+            render_save_dir=render_save_dir,
         )
     elif chosen_mode == "batched":
         results = measure_batched_gpu(
@@ -252,6 +266,45 @@ def _run_cost_measurement(
     return results
 
 
+def _merge_render_save_sidecars(save_dir, *, entries, max_abs, levers):
+    """Merge one shard's saved-render manifest + activation max_abs into
+    the shared sidecar files.
+
+    Cost shards run sequentially in a single process, so read-modify-write
+    per shard is race-free and keeps resume cheap: a re-run skips already
+    rendered ``.pt`` files and the sidecars accumulate monotonically.
+    """
+    save_dir = Path(save_dir)
+    man_path = save_dir / "render_manifest.json"
+    try:
+        manifest = json.loads(man_path.read_text())
+    except (OSError, ValueError):
+        manifest = {"levers": {}, "entries": []}
+    manifest["levers"] = {
+        k: v for k, v in dict(levers).items()
+        if isinstance(v, (bool, int, float, str))
+    }
+    known = {e.get("file") for e in manifest.get("entries", [])}
+    for e in entries:
+        if e["file"] not in known:
+            manifest.setdefault("entries", []).append(e)
+            known.add(e["file"])
+    tmp = man_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, indent=1))
+    os.replace(tmp, man_path)
+
+    abs_path = save_dir / "activation_max_abs.json"
+    try:
+        merged = json.loads(abs_path.read_text())
+    except (OSError, ValueError):
+        merged = {}
+    for q, v in max_abs.items():
+        merged[q] = max(float(v), float(merged.get(q, 0.0)))
+    tmp = abs_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(merged, indent=1))
+    os.replace(tmp, abs_path)
+
+
 def _measure_production_render_dense(
     module: nn.Module,
     *,
@@ -263,6 +316,7 @@ def _measure_production_render_dense(
     h_detail: "HDetailIndex | None",
     profile=None,
     log_prefix: str,
+    render_save_dir=None,
 ) -> dict:
     """Measure dense Linear costs using the production render primitive.
 
@@ -290,16 +344,54 @@ def _measure_production_render_dense(
         ),
     }
 
+    render_targets: list[tuple[str, nn.Linear]] = []
     for name, mod in module.named_modules():
         canonical_name = canonical_linear_name(name, profile)
         if not isinstance(mod, nn.Linear) or canonical_name not in target_names:
             continue
         if canonical_name not in act_cache:
             continue
+        render_targets.append((canonical_name, mod))
 
+    # Joint NVFP4 globals (export-faithful fused-sibling coherence) and
+    # rendered-weight persistence are only engaged in save mode.  Scores
+    # measured WITHOUT a save dir keep the historical per-Linear-global
+    # contract bit-for-bit; with a save dir, score and saved bytes both
+    # follow the export's joint convention so the cache is servable.
+    joint_globals: dict[str, "torch.Tensor"] = {}
+    saved_entries: list[dict[str, str]] = []
+    qname_max_abs: dict[str, float] = {}
+    if render_save_dir is not None:
+        from prismaquant.decision_units import fused_group_key
+        from prismaquant.export_native_compressed import compute_nvfp4_global_real
+
+        render_save_dir = Path(render_save_dir)
+        render_save_dir.mkdir(parents=True, exist_ok=True)
+        sibling_groups: dict[str, list[tuple[str, nn.Linear]]] = {}
+        for cname, m in render_targets:
+            sibling_groups.setdefault(
+                fused_group_key(profile, cname), []
+            ).append((cname, m))
+        for _gk, members in sibling_groups.items():
+            if len(members) < 2:
+                continue
+            cands = [
+                compute_nvfp4_global_real(m.weight.detach().float())
+                for _, m in members
+            ]
+            joint = torch.stack(cands).max()
+            for cname, _ in members:
+                joint_globals[cname] = joint
+
+    for canonical_name, mod in render_targets:
         W = mod.weight.detach().to(device=dev, dtype=dtype)
         X_cpu, row_indices = act_cache.load_with_row_indices(canonical_name)
         X = X_cpu.to(device=dev, dtype=dtype)
+        if render_save_dir is not None:
+            qname_max_abs[canonical_name] = max(
+                qname_max_abs.get(canonical_name, 0.0),
+                float(X.detach().abs().max().item()),
+            )
         y_ref = X @ W.T
         ref_energy = float(y_ref.float().pow(2).mean().item())
 
@@ -335,9 +427,28 @@ def _measure_production_render_dense(
                         qname=canonical_name,
                         activations=activations,
                         levers=levers,
+                        joint_global_real=joint_globals.get(canonical_name),
                         fisher_row_weights=gq_rows,
                         gate_trace=gate_trace,
                     )
+                    if render_save_dir is not None:
+                        from prismaquant.production_weight_cache import (
+                            _store_rendered_weight_entry,
+                        )
+                        store: dict[tuple[str, str], object] = {}
+                        _store_rendered_weight_entry(
+                            weights=store,
+                            cache_dir_path=render_save_dir,
+                            qname=canonical_name,
+                            fmt=fmt,
+                            tensor=W_hat,
+                            weight_dtype=dtype,
+                        )
+                        saved_entries.append({
+                            "file": str(next(iter(store.values()))),
+                            "qname": canonical_name,
+                            "fmt": fmt,
+                        })
                     gptq_steps = [
                         step for step in gate_trace
                         if isinstance(step, dict)
@@ -400,6 +511,31 @@ def _measure_production_render_dense(
             print(f"{log_prefix} production-render {processed}/{n_total} "
                   f"eta={eta:.0f}s", flush=True)
 
+    if render_save_dir is not None and (saved_entries or qname_max_abs):
+        # Unify max_abs across fused siblings (export convention) before
+        # merging into the shard-shared sidecar; siblings always co-reside
+        # in one shard, so shard-local unification is exact.
+        from prismaquant.decision_units import fused_group_key as _fgk
+
+        abs_groups: dict[str, list[str]] = {}
+        for q in qname_max_abs:
+            abs_groups.setdefault(_fgk(profile, q), []).append(q)
+        for _gk, members in abs_groups.items():
+            shared = max(qname_max_abs[m] for m in members)
+            for m in members:
+                qname_max_abs[m] = shared
+        _merge_render_save_sidecars(
+            render_save_dir,
+            entries=saved_entries,
+            max_abs=qname_max_abs,
+            levers=levers,
+        )
+        print(
+            f"{log_prefix} render-save: persisted {len(saved_entries)} "
+            f"rendered weights to {render_save_dir}",
+            flush=True,
+        )
+
     out = _finalize_results(accum)
     for per_name in out.values():
         for entry in per_name.values():
@@ -434,6 +570,7 @@ def _run_body_cost_shard(
     model_name: str,
     probe_path: str,
     render_path: str = "registry",
+    render_save_dir=None,
 ):
     model = ctx.model
     try:
@@ -522,6 +659,7 @@ def _run_body_cost_shard(
             log_prefix=f"[incremental-cost/{shard_kind}]",
             profile=profile,
             render_path=render_path,
+            render_save_dir=render_save_dir,
         )
     finally:
         for L in installed:
@@ -582,6 +720,7 @@ def _run_mtp_cost_shard(
     model_name: str,
     probe_path: str,
     render_path: str = "registry",
+    render_save_dir=None,
 ):
     from .mtp_module import MtpModule, _load_into_mtp, _load_mtp_state_dict
 
@@ -686,6 +825,7 @@ def _run_mtp_cost_shard(
             log_prefix="[incremental-cost/mtp]",
             profile=profile,
             render_path=render_path,
+            render_save_dir=render_save_dir,
         )
     finally:
         del mtp_wrapper, inner_mtp, raw
@@ -764,6 +904,7 @@ def _run_visual_cost_shard(
     mm_ctx: "StreamingContext | None" = None,
     mm_offload_folder: str | None = None,
     render_path: str = "registry",
+    render_save_dir=None,
 ) -> "StreamingContext | None":
     """Measure per-(visual-Linear, format) cost using an incremental
     multimodal streaming context (visual tower fully resident; body
@@ -876,6 +1017,7 @@ def _run_visual_cost_shard(
         log_prefix="[incremental-cost/visual]",
         profile=profile,
         render_path=render_path,
+        render_save_dir=render_save_dir,
     )
     if device.startswith("cuda"):
         torch.cuda.empty_cache()
@@ -926,6 +1068,15 @@ def main():
                          "so FP8/MXFP8 costs include GPTQ gates. Packed "
                          "experts keep the current export-faithful packed "
                          "measurement path.")
+    ap.add_argument("--render-save-dir", default=None,
+                    help="With --render-path production: persist every "
+                         "non-BF16 rendered weight as a production-cache "
+                         ".pt entry in this directory (plus "
+                         "render_manifest.json + activation_max_abs.json "
+                         "sidecars), rendered with export-faithful joint "
+                         "NVFP4 fused-sibling globals. Lets the pipeline "
+                         "build the production weight cache WITHOUT a "
+                         "full-model load (assemble_production_cache).")
     ap.add_argument("--chunk-size", type=int, default=256)
     ap.add_argument("--swap-grow-limit-mb", type=int, default=256)
     ap.add_argument("--min-mem-available-mb", type=int, default=2048)
@@ -1076,6 +1227,7 @@ def main():
             h_detail_dir=args.h_detail_dir,
             formats=[s.name for s in specs],
             render_path=args.render_path,
+            render_save_dir=args.render_save_dir,
             n_linears_expected=sum(
                 1 for n in stats if re.search(linear_include, n)
             ),
@@ -1155,6 +1307,7 @@ def main():
                     model_name=args.model,
                     probe_path=args.probe,
                     render_path=args.render_path,
+                    render_save_dir=args.render_save_dir,
                 )
             elif kind == "mtp":
                 _run_mtp_cost_shard(
@@ -1173,6 +1326,7 @@ def main():
                     model_name=args.model,
                     probe_path=args.probe,
                     render_path=args.render_path,
+                    render_save_dir=args.render_save_dir,
                 )
             elif kind == "visual":
                 # Phase 2 multimodal path: if the probe's multimodal pass
@@ -1200,6 +1354,7 @@ def main():
                     mm_ctx=mm_ctx,
                     mm_offload_folder=mm_offload_folder,
                     render_path=args.render_path,
+                    render_save_dir=args.render_save_dir,
                 )
             else:
                 # Other unclassified shard kinds — keep the empty-pickle
