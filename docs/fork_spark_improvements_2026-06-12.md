@@ -162,3 +162,27 @@ needed the a06e91f visual exemption):
   displace MXFP8 as the escalation tier at parity bpp with the shipped
   artifact; probe + all render caches already exist, so it is an
   allocator+recache+export-only run.
+
+### p506mix: MXFP6 as the escalation tier (final bridge result)
+
+Production-shape menu `NVFP4,MXFP6_E2M3,MXFP8_E4M3,BF16` at
+TARGET_BITS=5.06 (warm-cache rerun, ~40 min): the allocator displaced
+MXFP8 entirely — final mix NVFP4 ×168 + MXFP6_E2M3 ×22 + BF16 ×2 at
+**4.981 bpp** (26 GB). Bench: tools 6/6, MTP 67.8%,
+TPS 57.9/128.9/187.8.
+
+Four-way picture (same harness, same day, kv fp8 + MTP k=3):
+
+| artifact | bpp | tools | MTP acc | TPS 1/4/8 |
+|---|---|---|---|---|
+| BF16 source        | 16    | 6/6 | —      | 49.5/88.2/128.3 |
+| PQ-5.06 (shipped)  | 5.06  | 6/6 | 67.2%  | 65.0/152.3/251.2 |
+| p506mix (new)      | 4.981 | 6/6 | 67.8%  | 57.9/128.9/187.8 |
+| MXFP6-pure 6.3     | 6.30  | 6/6 | 69.7%  | 48.4/81.9/132.0  |
+
+Conclusions: (1) fp6 E2M3 dominates fp8 E4M3 as the per-Linear
+escalation format on measured error — at the 5-bpp point the allocator
+never picks MXFP8 when MXFP6 is on the menu; (2) acceptance scales with
+expert precision (67.2 → 67.8 → 69.7); (3) the remaining TPS gap on
+MXFP6-bearing artifacts is purely the Tier-1 dequant (BF16 GEMMs on the
+fp6 share) and closes when a CUTLASS fp6 GEMM lands upstream.
