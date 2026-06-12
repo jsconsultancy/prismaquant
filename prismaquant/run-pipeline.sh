@@ -284,6 +284,20 @@ echo "  PRODUCTION_CACHE_LRU_GB=$PRODUCTION_CACHE_LRU_GB PRODUCTION_CACHE_PREFET
 echo "  SELECTION_MODE=$SELECTION_MODE VALIDATED_FRONTIER_NSAMPLES=$VALIDATED_FRONTIER_NSAMPLES VALIDATED_FRONTIER_SEQLEN=$VALIDATED_FRONTIER_SEQLEN VALIDATED_FRONTIER_PICK=$VALIDATED_FRONTIER_PICK"
 echo
 
+# DATASET may be a local JSONL/JSON path or a named dataset id (e.g.
+# ultrachat_200k). The default points at a calibration file that exists on
+# the original dev box only — fail fast on a dangling path instead of dying
+# minutes later inside the probe's dataset loader.
+if [[ "$DATASET" == /* || "$DATASET" == *.jsonl || "$DATASET" == *.json ]]; then
+  if [[ ! -f "$DATASET" ]]; then
+    echo "[pipeline] ERROR: DATASET points to a missing file: $DATASET" >&2
+    echo "           Build the default calibration set first:" >&2
+    echo "             python3 tools/build_diverse_calibration.py --tokenizer \$MODEL_PATH --output $DATASET" >&2
+    echo "           or set DATASET=ultrachat_200k for a quick named-dataset run." >&2
+    exit 2
+  fi
+fi
+
 PIPELINE_SPEC_ARGS=(
   python3 -m prismaquant.pipeline
   --write-default-production "$PIPELINE_SPEC_PATH"

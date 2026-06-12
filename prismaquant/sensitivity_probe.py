@@ -1823,7 +1823,9 @@ def load_probe_model_and_tokenizer(model_path: str,
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     staged = stage_text_only(model_path)
-    tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=True)
+    from prismaquant.tokenizer_loading import load_tokenizer
+
+    tokenizer = load_tokenizer(staged, trust_remote_code=True)
     load_device_map = device_map if device_map is not None else requested_device
 
     from_pretrained_kwargs = {

@@ -466,7 +466,9 @@ def main(argv: list[str] | None = None) -> int:
         work_root=work_root,
         device_map=args.device_map,
     )
-    tokenizer = AutoTokenizer.from_pretrained(
+    from prismaquant.tokenizer_loading import load_tokenizer
+
+    tokenizer = load_tokenizer(
         args.model,
         trust_remote_code=True,
         local_files_only=Path(args.model).exists(),

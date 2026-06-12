@@ -471,7 +471,9 @@ def main():
         model = AutoModelForCausalLM.from_pretrained(
             staged, torch_dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True,
         )
-        tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=True)
+        from prismaquant.tokenizer_loading import load_tokenizer
+
+        tokenizer = load_tokenizer(staged, trust_remote_code=True)
         device = next(model.parameters()).device
         try:
             from prismaquant.model_profiles import detect_profile

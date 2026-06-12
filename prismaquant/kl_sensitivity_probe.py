@@ -2556,7 +2556,9 @@ def run_probe(args: argparse.Namespace) -> dict:
     staged = stage_text_only_under_work_root(args.model, work_root)
     local_only = bool(args.local_files_only or Path(staged).exists())
 
-    tokenizer = AutoTokenizer.from_pretrained(
+    from prismaquant.tokenizer_loading import load_tokenizer
+
+    tokenizer = load_tokenizer(
         staged,
         trust_remote_code=True,
         local_files_only=local_only,

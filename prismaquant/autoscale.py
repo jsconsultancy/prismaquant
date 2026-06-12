@@ -277,6 +277,79 @@ def pick_cache_headroom_gb(
     }
 
 
+def layers_per_shard_options(
+    model_path: str,
+    *,
+    nsamples: int,
+    seqlen: int,
+    candidates: tuple[int, ...] = (1, 2, 4, 8),
+    safety_gb: float = DEFAULT_SAFETY_GB,
+    available_ram_bytes: int | None = None,
+) -> dict:
+    """Build a user-facing comparison of LAYERS_PER_SHARD choices.
+
+    Larger shards mean fewer reverse sweeps (faster probe) at the cost
+    of more gradient + retained-activation memory per shard.  Returns::
+
+        {"auto": <picked lps>, "diagnostics": {...},
+         "options": [{"lps", "auto", "sweeps", "shard_active_gb", "fits"}]}
+
+    ``options`` is empty when the model config can't be read (the same
+    condition under which :func:`pick_layers_per_shard` falls back to its
+    default).  Render with :func:`format_layers_per_shard_options`.
+    """
+    auto_lps, diag = pick_layers_per_shard(
+        model_path, nsamples=nsamples, seqlen=seqlen, safety_gb=safety_gb,
+        available_ram_bytes=available_ram_bytes,
+    )
+    n_layers = diag.get("n_layers")
+    per_active = diag.get("per_layer_active_gb")
+    budget = diag.get("shard_budget_gb")
+    report = {"auto": auto_lps, "diagnostics": diag, "options": []}
+    if not n_layers or not per_active:
+        return report
+    cands = sorted({c for c in candidates if 1 <= c <= n_layers} | {auto_lps})
+    for c in cands:
+        shard_gb = per_active * c
+        report["options"].append({
+            "lps": c,
+            "auto": c == auto_lps,
+            "sweeps": -(-n_layers // c),  # ceil
+            "shard_active_gb": round(shard_gb, 2),
+            "fits": (shard_gb <= budget) if budget else None,
+        })
+    return report
+
+
+def format_layers_per_shard_options(report: dict) -> list[str]:
+    """Render :func:`layers_per_shard_options` as log lines."""
+    options = report.get("options") or []
+    if not options:
+        return [
+            "[autoscale] LAYERS_PER_SHARD options unavailable "
+            "(model config unreadable); using "
+            f"lps={report.get('auto')}"
+        ]
+    budget = (report.get("diagnostics") or {}).get("shard_budget_gb")
+    lines = [
+        "[autoscale] LAYERS_PER_SHARD options "
+        "(override with env LAYERS_PER_SHARD=<n>; * = auto pick):"
+    ]
+    for o in options:
+        mark = "*" if o["auto"] else " "
+        warn = "" if o["fits"] in (None, True) else "  <- exceeds shard budget"
+        lines.append(
+            f"[autoscale]   {mark} lps={o['lps']:<3d} sweeps={o['sweeps']:<4d} "
+            f"shard_mem~{o['shard_active_gb']:6.1f} GB{warn}"
+        )
+    if budget:
+        lines.append(
+            f"[autoscale]   fewer sweeps = faster probe, more per-shard memory "
+            f"(shard budget {budget:.1f} GB)"
+        )
+    return lines
+
+
 def autoscale(
     model_path: str,
     *,

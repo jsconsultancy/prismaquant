@@ -2904,12 +2904,18 @@ def main():
         raise SystemExit(f"empty layer range: start={start} end={end}")
 
     # Resolve --layers-per-shard: int literal or "auto" (hardware-adaptive).
+    # Either way, print the comparison table so operators can see what each
+    # choice costs and override with LAYERS_PER_SHARD=<n> on the next run.
     lps_arg = str(args.layers_per_shard).strip()
+    from .autoscale import format_layers_per_shard_options, layers_per_shard_options
+    lps_report = layers_per_shard_options(
+        args.model, nsamples=args.nsamples, seqlen=args.seqlen,
+    )
+    for line in format_layers_per_shard_options(lps_report):
+        print(line, flush=True)
     if lps_arg.lower() in ("auto", ""):
-        from .autoscale import pick_layers_per_shard
-        lps, lps_diag = pick_layers_per_shard(
-            args.model, nsamples=args.nsamples, seqlen=args.seqlen,
-        )
+        lps = lps_report["auto"]
+        lps_diag = lps_report["diagnostics"]
         print(f"[incremental] layers_per_shard=auto -> {lps} "
               f"(available={lps_diag.get('available_gb',0):.1f} GB, "
               f"per_layer_weight={lps_diag.get('per_layer_weight_gb',0):.2f} GB, "
@@ -2920,6 +2926,8 @@ def main():
         args.layers_per_shard = lps
     else:
         args.layers_per_shard = int(lps_arg)
+        print(f"[incremental] layers_per_shard=explicit -> {args.layers_per_shard} "
+              f"(auto would pick {lps_report['auto']})", flush=True)
 
     print("[incremental] minimax_fast_moe="
           f"{bool(args.minimax_fast_moe)} "
@@ -3036,7 +3044,9 @@ def main():
         if ctx is None:
             from transformers import AutoTokenizer
             staged = stage_text_only(args.model)
-            tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=True)
+            from prismaquant.tokenizer_loading import load_tokenizer
+
+            tokenizer = load_tokenizer(staged, trust_remote_code=True)
             offload_folder = str(work_dir / "streaming_offload")
             ctx = _build_streaming_context(
                 args.model,

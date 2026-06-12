@@ -250,7 +250,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"[build-prod-cache] device={device}", flush=True)
     try:
         local_only = Path(staged).exists()
-        tokenizer = AutoTokenizer.from_pretrained(
+        from prismaquant.tokenizer_loading import load_tokenizer
+
+        tokenizer = load_tokenizer(
             staged, trust_remote_code=True, local_files_only=local_only,
         )
         if args.dataset:
