@@ -237,15 +237,9 @@ def _mxfp6_moe_config(M: int) -> dict[str, int]:
     compute-bound and want the fat 128x64x64 tile with grouped L2 reuse
     (-18% at M=16384).
     """
-    if M <= 16:
-        return {
-            "BLOCK_SIZE_M": 16,
-            "BLOCK_SIZE_N": 32,
-            "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 1,
-            "num_warps": 4,
-            "num_stages": 3,
-        }
+    # NOTE: the sweep's M<=16 winner (BN32/BK64) was within noise at the
+    # kernel level (~1%) but regressed conc-1 serving TPS by ~7% (CUDA-graph
+    # decode at M=4); the BN64/BK32 tile is kept for the whole M<=256 range.
     if M <= 256:
         return {
             "BLOCK_SIZE_M": 16,

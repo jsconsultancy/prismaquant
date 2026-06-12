@@ -227,17 +227,30 @@ dense-Linear path.
 | artifact | tier | resident | tools | MTP acc | TPS 1/4/8 |
 |---|---|---|---|---|---|
 | MXFP6-pure 6.3 | Tier-1 | ~72 GiB (BF16) | 6/6 | 69.7% | 48.4/81.9/132.0 |
-| MXFP6-pure 6.3 | **Tier-2** | **30.1 GiB** | 6/6 | 68.5% | **50.0/96.1/149.4** |
+| MXFP6-pure 6.3 | Tier-2 untuned | 30.1 GiB | 6/6 | 68.5% | 50.0/96.1/149.4 |
+| MXFP6-pure 6.3 | **Tier-2 tuned** | **30.1 GiB** | 6/6 | 69.1% | **51.0/104.9/157.5** |
 | p506mix 4.981  | Tier-1 | ~31 GiB | 6/6 | 67.8% | 57.9/128.9/187.8 |
-| p506mix 4.981  | **Tier-2** | **25.2 GiB** | 6/6 | 68.9% | **59.3/135.4/200.1** |
+| p506mix 4.981  | Tier-2 untuned | 25.2 GiB | 6/6 | 68.9% | 59.3/135.4/200.1 |
+| p506mix 4.981  | **Tier-2 tuned** | **25.2 GiB** | 6/6 | 68.3% | **58.7/135.8/211.1** |
 | PQ-5.06 native (ref) | — | ~22 GiB | 6/6 | 67.2% | 65.0/152.3/251.2 |
 
 Reading: Tier-2 strictly dominates Tier-1 — faster at every concurrency
-(+13-17% on the pure artifact at conc 4/8) while serving the pure-fp6 35B
+(pure artifact: +5/+28/+19% after tuning) while serving the pure-fp6 35B
 at 30 GiB instead of ~72 (KV pool grows 47.5 GiB at util 0.7). Quality
-unchanged (tools 6/6 both; MTP within run noise — 68.5/68.9 vs 69.7/67.8;
-weight math is bit-identical). Success-gate check vs PQ-5.06 native on
-p506mix: conc 1 −8.8% and conc 4 −11.1% (inside the ~15% target), conc 8
-−20.3% (outside; was −25.2% under Tier-1) — large-batch tail is block-
-config tuning headroom (GROUP_SIZE_M/num_warps/BLOCK_K for prefill-heavy
-M), not format overhead. Residency target (~35-40 GiB) beaten at 30.1 GiB.
+unchanged (tools 6/6 everywhere; MTP acceptance 68.3-69.8 across all
+Tier-2 runs = run noise around the Tier-1 values; weight math is
+bit-identical). Success-gate check vs PQ-5.06 native on p506mix, tuned:
+conc 1 −9.7%, conc 4 −10.8% (inside the ~15% target), conc 8 −16.0%
+(borderline; was −25.2% Tier-1, −20.3% untuned).
+
+**Block-config tuning (2026-06-13)** — `tier2_config_sweep.py` at the real
+shapes (E=256, H=2048, I=512, top_k=8): with 256 experts the per-expert
+token counts stay small, so the 16-row M tile wastes far less
+moe_align padding than the wna16-derived 64-row tile (−17% kernel time at
+M=128/256 — the conc-8 MTP-decode regime), and >4096-token prefill chunks
+want a fat 128x64x64 GROUP_SIZE_M=8 8-warp tile (−18% at M=16384). One
+sweep winner was rejected by serving: the M<=16 BN32/BK64 tile (~1%
+kernel-level, within noise) cost −7% conc-1 TPS in CUDA-graph decode —
+heuristic keeps BN64/BK32 for all M<=256. Remaining conc-8 gap is the
+Triton bf16-dot + inline-decode cost on the fp6 share; the Tier-3 native
+path (below) is the answer, not further block tuning.

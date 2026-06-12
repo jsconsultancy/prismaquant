@@ -63,7 +63,7 @@ aggregate decode tok/s at concurrency 1/4/8:
 | serving mode | resident weights | TPS 1/4/8 | MTP acc |
 |---|---|---|---|
 | Tier-1 (load-time dequant) | ~31 GiB | 57.9 / 128.9 / 187.8 | 67.8% |
-| Tier-2 (packed + Triton inline dequant) | **25.2 GiB** | **59.3 / 135.4 / 200.1** | 68.9% |
+| Tier-2 (packed + Triton inline dequant) | **25.2 GiB** | **58.7 / 135.8 / 211.1** | 68.3% |
 
 The NVFP4 share runs on vLLM's native kernels in both modes; only the 22
 fp6 expert groups change path.
