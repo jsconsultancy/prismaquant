@@ -49,10 +49,16 @@ from vllm.model_executor.utils import set_weight_attrs
 __all__ = ["CompressedTensorsW6A16Mxfp6MoEMethod"]
 
 _TIER2_ENV = "PRISMAQUANT_MXFP6_TIER2"
+_TIER3_ENV = "PRISMAQUANT_MXFP6_TIER3"
+_TIER3_MIN_TOKENS_ENV = "PRISMAQUANT_MXFP6_TIER3_MIN_TOKENS"
 
 
 def _tier2_enabled() -> bool:
     return os.environ.get(_TIER2_ENV, "0") == "1"
+
+
+def _tier3_enabled() -> bool:
+    return os.environ.get(_TIER3_ENV, "0") == "1"
 
 
 class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
@@ -66,7 +72,28 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
             )
         super().__init__(moe)
         self.variant = variant
-        self.tier2 = _tier2_enabled()
+        # Tier-3 (native W6A8 grouped GEMM) keeps Tier-2 as the small-batch
+        # path, so enabling Tier-3 implies the Tier-2 wiring.
+        self.tier3 = _tier3_enabled()
+        self.tier2 = _tier2_enabled() or self.tier3
+        self.tier3_min_tokens = int(
+            os.environ.get(_TIER3_MIN_TOKENS_ENV, "256")
+        )
+        if self.tier3:
+            if variant != "fp6_e2m3":
+                raise ValueError(
+                    "MXFP6 Tier-3 is only instantiated for fp6_e2m3 (the "
+                    f"shipped artifact variant); got {variant!r}. Unset "
+                    f"{_TIER3_ENV} or use Tier-2."
+                )
+            try:
+                import prismaquant_mxfp6_tier3  # noqa: F401
+            except ImportError as exc:
+                raise ImportError(
+                    f"{_TIER3_ENV}=1 but the prismaquant_mxfp6_tier3 "
+                    "extension is not installed (sm_121a build; see "
+                    "vllm_patches/mxfp6/tier3/)"
+                ) from exc
 
     def create_weights(
         self,
@@ -160,6 +187,36 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
                         f"MXFP6 Tier-2 requires {name} contiguous along its "
                         f"last dim, got strides {param.stride()}"
                     )
+            if self.tier3:
+                # Tier-3 reads the SAME packed fp6 bytes (quark Pack_fp6 ==
+                # CUTLASS dense 6-bit subbyte packing); only the E8M0 weight
+                # scales need the Sm1xx 128x4 swizzle, precomputed here.
+                from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_tier3_moe import (  # noqa: E501
+                    swizzle_sf_128x4,
+                )
+
+                for nk_name, packed in (
+                    ("w13", layer.w13_weight_packed),
+                    ("w2", layer.w2_weight_packed),
+                ):
+                    n_dim = packed.size(1)
+                    k_dim = packed.size(2) * 4 // 3
+                    if n_dim % 128 != 0 or k_dim % 128 != 0:
+                        raise ValueError(
+                            f"MXFP6 Tier-3 requires {nk_name} N/K multiples "
+                            f"of 128, got N={n_dim} K={k_dim}; unset "
+                            f"{_TIER3_ENV} for this artifact"
+                        )
+                w13_sfb = torch.stack([
+                    swizzle_sf_128x4(layer.w13_weight_scale.data[e])
+                    for e in range(layer.w13_weight_scale.size(0))
+                ]).contiguous()
+                w2_sfb = torch.stack([
+                    swizzle_sf_128x4(layer.w2_weight_scale.data[e])
+                    for e in range(layer.w2_weight_scale.size(0))
+                ]).contiguous()
+                layer.register_buffer("w13_sfb_tier3", w13_sfb)
+                layer.register_buffer("w2_sfb_tier3", w2_sfb)
             return
 
         w13 = dequant_mxfp6(
@@ -240,6 +297,33 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
             )
         # Shared experts are handled by the MoE runner for methods without
         # an internal modular kernel (same contract as vLLM's WNA16 method).
+        if (
+            self.tier3
+            and x.size(0) > self.tier3_min_tokens
+            and layer.expert_map is None
+        ):
+            from vllm.model_executor.layers.fused_moe.activation import (
+                MoEActivation,
+            )
+            from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_tier3_moe import (  # noqa: E501
+                fused_experts_mxfp6_tier3,
+            )
+
+            if layer.activation == MoEActivation.SILU:
+                return fused_experts_mxfp6_tier3(
+                    x,
+                    layer.w13_weight_packed,
+                    layer.w2_weight_packed,
+                    layer.w13_sfb_tier3,
+                    layer.w2_sfb_tier3,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    apply_router_weight_on_input=(
+                        layer.apply_router_weight_on_input
+                    ),
+                )
+            # Non-silu activations fall through to the Tier-2 kernel.
+
         from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
             fused_experts_mxfp6,
         )

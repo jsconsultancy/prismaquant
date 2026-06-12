@@ -179,6 +179,7 @@ def test_installer_copy_specs_pin_tier2_overlay_files():
         "mxfp6_dequant.py",
         "compressed_tensors_w6a16_mxfp6.py",
         "mxfp6_fused_moe_triton.py",
+        "mxfp6_tier3_moe.py",
         "compressed_tensors_moe_w6a16_mxfp6.py",
     }
     assert {dest for _, dest in install.COPY_SPECS} == {"schemes", "moe"}
@@ -202,6 +203,94 @@ def test_moe_method_source_pins_tier2_env_gate():
     # Tier-1 fallback intact: load-time dequant + parent kernel setup.
     assert "dequant_mxfp6(" in src
     assert "super().process_weights_after_loading(layer)" in src
+
+
+def _load_tier3_module():
+    spec = importlib.util.spec_from_file_location(
+        "mxfp6_tier3_moe_patch",
+        _PATCH_FILE.parent / "mxfp6_tier3_moe.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_tier3_swizzle_sf_matches_index_formula():
+    # CUTLASS Sm1xx SF layout (SfKMajorAtom tiled Step<_2,_1>): within a
+    # 128-row x 4-col tile, element (r, k) sits at (r%32)*16 + ((r//32)%4)*4
+    # + (k%4); K-tiles are fastest (stride 512), row-tiles outermost.
+    mod = _load_tier3_module()
+    for R, cols in ((256, 8), (130, 5), (128, 4)):
+        sf = (torch.arange(R * cols, dtype=torch.int32) % 251).to(
+            torch.uint8
+        ).reshape(R, cols)
+        out = mod.swizzle_sf_128x4(sf)
+        nk = (cols + 3) // 4
+        for r in range(R):
+            for k in range(cols):
+                idx = (
+                    (r // 128) * nk * 512
+                    + (k // 4) * 512
+                    + (r % 32) * 16
+                    + ((r // 32) % 4) * 4
+                    + (k % 4)
+                )
+                assert out[idx] == sf[r, k], (R, cols, r, k)
+        # padding stays zero
+        assert out.numel() == ((R + 127) // 128) * 128 * nk * 4
+
+
+def test_tier3_routing_pins_padded_expert_blocks():
+    mod = _load_tier3_module()
+    torch.manual_seed(41)
+    M, top_k, E = 37, 4, 16
+    topk_ids = torch.stack(
+        [torch.randperm(E)[:top_k] for _ in range(M)]
+    ).to(torch.int32)
+    perm, dest_sorted, dest_row, offsets, m_pad_max = mod.tier3_routing(
+        topk_ids, E
+    )
+    flat = topk_ids.reshape(-1).to(torch.int64)
+    counts = torch.bincount(flat, minlength=E)
+    # offsets: cumulative 128-padded counts
+    padded = ((counts + 127) // 128) * 128
+    assert torch.equal(offsets[1:] - offsets[:-1], padded)
+    assert int(offsets[-1]) <= m_pad_max
+    assert m_pad_max % mod.ROW_ALIGN == 0
+    # each pair lands inside its expert's block, in token order
+    for i in range(flat.numel()):
+        e = int(flat[perm[i]])
+        assert int(offsets[e]) <= int(dest_sorted[i]) < int(
+            offsets[e] + counts[e]
+        )
+    # pair-order map is the inverse scatter of the sorted map
+    assert torch.equal(dest_row[perm], dest_sorted)
+    # rows are unique (no collisions)
+    assert dest_row.unique().numel() == flat.numel()
+
+
+def test_tier3_module_is_torch_only_at_import():
+    src = (_PATCH_FILE.parent / "mxfp6_tier3_moe.py").read_text(
+        encoding="utf-8"
+    )
+    head = src.split("def fused_experts_mxfp6_tier3", 1)[0]
+    assert "import vllm" not in head
+    assert "import prismaquant_mxfp6_tier3" not in head
+    assert "from vllm" not in head
+
+
+def test_moe_method_source_pins_tier3_env_gate():
+    src = (_PATCH_FILE.parent / "compressed_tensors_moe_w6a16_mxfp6.py").read_text(
+        encoding="utf-8"
+    )
+    assert '_TIER3_ENV = "PRISMAQUANT_MXFP6_TIER3"' in src
+    assert "fused_experts_mxfp6_tier3" in src
+    assert "tier3_min_tokens" in src
+    # Tier-3 must imply the Tier-2 fallback machinery
+    assert "_tier2_enabled() or self.tier3" in src
+    # and fail fast without the extension or on non-e2m3 variants
+    assert "prismaquant_mxfp6_tier3" in src
+    assert 'variant != "fp6_e2m3"' in src
 
 
 def test_patch_dequant_matches_exporter_for_packed_experts_3d():
