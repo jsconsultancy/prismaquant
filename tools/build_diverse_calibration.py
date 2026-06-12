@@ -95,6 +95,19 @@ MANIFEST: dict[str, Any] = {
                     "por_Latn",
                 ],
             },
+            {
+                "dataset": "facebook/xnli",
+                "config": "all_languages",
+                "split": "train",
+                "revision": "b8dd5d7af51114dbda02c0e3f6133f332186418e",
+                "languages": [
+                    "ar", "bg", "de", "el", "en", "es", "fr", "hi",
+                    "ru", "sw", "th", "tr", "ur", "vi", "zh",
+                ],
+                "note": "High-volume backstop so the multilingual quota can "
+                        "always be met after the small FLORES mirrors exhaust "
+                        "(392k rows x 15 languages).",
+            },
         ],
     },
 }
@@ -223,8 +236,21 @@ def _iter_parallel_texts(source: dict[str, Any]) -> Iterator[str]:
 
 
 def iter_texts_with_fallbacks(domain: str, sources: list[dict[str, Any]]) -> Iterator[tuple[str, str]]:
-    """Yield ``(text, dataset_id)`` from the first usable source."""
+    """Yield ``(text, dataset_id)`` from each source in order.
+
+    Sources are consumed sequentially: the primary source first, then each
+    fallback once the previous one is exhausted or fails.  Callers stop
+    consuming as soon as their quota is met, so a sufficient primary source
+    produces exactly the same mix as before.
+
+    Stopping after the first source that yielded *any* row is not safe: a
+    small primary source can starve the domain quota even though a later
+    fallback has plenty of data (observed in production — a small FLORES
+    mirror filled 20/52 multilingual rows and the build died with no
+    fallback attempted).
+    """
     errors: list[str] = []
+    yielded_any = False
     for source in sources:
         dataset_id = str(source["dataset"])
         try:
@@ -236,16 +262,14 @@ def iter_texts_with_fallbacks(domain: str, sources: list[dict[str, Any]]) -> Ite
                 iterator = _iter_parallel_texts(source)
             else:
                 iterator = _iter_plain_texts(source)
-            yielded = False
             for text in iterator:
-                yielded = True
+                yielded_any = True
                 yield text, dataset_id
-            if yielded:
-                return
         except Exception as exc:
             errors.append(f"{dataset_id}: {type(exc).__name__}: {exc}")
-    joined = "; ".join(errors) if errors else "no rows yielded"
-    raise RuntimeError(f"no usable source for {domain}: {joined}")
+    if not yielded_any:
+        joined = "; ".join(errors) if errors else "no rows yielded"
+        raise RuntimeError(f"no usable source for {domain}: {joined}")
 
 
 def _encode(tokenizer, text: str) -> list[int]:
@@ -295,7 +319,11 @@ def pack_token_windows(
     if len(records) < needed and len(buffer) >= min_tokens:
         emit(buffer)
     if len(records) < needed:
-        raise RuntimeError(f"only built {len(records)}/{needed} {domain} rows")
+        raise RuntimeError(
+            f"only built {len(records)}/{needed} {domain} rows after exhausting "
+            f"all configured sources; add a higher-volume fallback to "
+            f"MANIFEST['sources']['{domain}'] or lower --rows"
+        )
     return records[:needed]
 
 
