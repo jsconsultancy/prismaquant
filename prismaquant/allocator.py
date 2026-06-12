@@ -255,6 +255,17 @@ def _pareto_knee_summary(curve: list[dict]) -> dict:
 
 
 def _allowed_format(target_profile: str, name: str, fmt: str) -> bool:
+    # Registry-level serving truth comes first: research-only formats (no
+    # export reconciliation path / no vLLM kernel) never enter menus for
+    # vLLM serving profiles, regardless of the per-profile rule lists.
+    # Enumerated deny lists let new research formats slip through
+    # (audit_questions.md Q1); the registry flag is the source of truth.
+    if str(target_profile).startswith("vllm"):
+        from . import format_registry as _fr
+
+        _spec = _fr.REGISTRY.get(_fr.canonical_format_name(fmt))
+        if _spec is not None and not _spec.exportable_to_vllm:
+            return False
     decision = check_serving_format(target_profile, name, fmt)
     if not decision.legal and decision.detail.startswith("unknown target profile"):
         raise ValueError(decision.detail)

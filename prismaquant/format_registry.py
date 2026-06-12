@@ -53,6 +53,13 @@ class FormatSpec:
     act_group_size: int | None = None
     family: str = "generic"       # "nv", "mx", "int", "fp"
     min_capability_sm: int = 80   # minimum CUDA compute capability
+    # Registry-level serving truth (audit_questions.md Q1/Q2): True only
+    # when the native exporter has a served-metadata reconciliation path
+    # AND vLLM loads + generates the format with a production kernel.
+    # Research-only entries (MXFP6 pending a vLLM compressed-tensors
+    # scheme, INT4/INT8 pending export reconciliation, E5M2 pending a
+    # load smoke) must not enter allocator menus under vllm_* profiles.
+    exportable_to_vllm: bool = True
     # The autoround layer_config dict. Leave as callable for lazy config.
     autoround_config: Callable[[], dict] = field(default=lambda: {})
     # RTN quantize+dequantize, returns the rounded tensor (same shape+dtype).
@@ -620,6 +627,7 @@ register_format(FormatSpec(
 ))
 register_format(FormatSpec(
     name="MXFP6_E3M2",
+    exportable_to_vllm=False,
     weight_bits=6, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
     weight_element_dtype="fp6_e3m2", act_bits=6, act_dtype_name="fp6_e3m2",
     act_group_size=32, family="mx", min_capability_sm=100,
@@ -629,6 +637,7 @@ register_format(FormatSpec(
 ))
 register_format(FormatSpec(
     name="MXFP6_E2M3",
+    exportable_to_vllm=False,
     weight_bits=6, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
     weight_element_dtype="fp6_e2m3", act_bits=6, act_dtype_name="fp6_e2m3",
     act_group_size=32, family="mx", min_capability_sm=100,
@@ -647,6 +656,7 @@ register_format(FormatSpec(
 ))
 register_format(FormatSpec(
     name="MXFP8_E5M2",  # wider dynamic range, less mantissa precision
+    exportable_to_vllm=False,
     weight_bits=8, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
     weight_element_dtype="fp8_e5m2", act_bits=8, act_dtype_name="fp8_e5m2",
     act_group_size=32, family="mx", min_capability_sm=100,
@@ -696,6 +706,7 @@ register_format(FormatSpec(
 # INT8 per-channel / INT4 per-group
 register_format(FormatSpec(
     name="INT8_W8A16",
+    exportable_to_vllm=False,
     weight_bits=8, group_size=0, scale_bits=16, scale_dtype_name="fp16",
     weight_element_dtype="int8",
     family="int", min_capability_sm=70,
@@ -705,6 +716,7 @@ register_format(FormatSpec(
 ))
 register_format(FormatSpec(
     name="INT4_W4A16_g128",
+    exportable_to_vllm=False,
     weight_bits=4, group_size=128, scale_bits=16, scale_dtype_name="fp16",
     weight_element_dtype="int4",
     family="int", min_capability_sm=70,
