@@ -459,6 +459,11 @@ def main(argv: list[str] | None = None) -> int:
             "production_recache requires a CUDA-resident model. CPU/offload "
             f"device_map={args.device_map!r} is not allowed."
         )
+    # Full-model materialization below — refuse in seconds rather than be
+    # OOM-killed minutes into the weight load (see memory_preflight docs).
+    from prismaquant.memory_preflight import check_full_load
+
+    check_full_load(args.model, stage="production_recache")
     model = load_text_model_under_work_root(
         args.model,
         device=args.device,

@@ -125,6 +125,18 @@ validate_quantized_model ─► PPL / log-likelihood / ToolEval-style gates
 
 For models that don't fit in RAM, the probe and cost stages run in **incremental streaming mode**: layers are loaded from disk one at a time, hooked, measured, unloaded. Peak memory is bounded by `~1 layer + a tunable cache`. Multi-chunk calibration (run probe N times across calibration shards, merge) lets you trade wall time for signal.
 
+**When the source checkpoint itself exceeds host RAM headroom** (e.g. a 72 GB
+BF16 35B on a 121 GB unified-memory host running anything else), use
+`COST_MODE=production-render-stream`: the streaming cost stage renders
+production-faithful weights (GPTQ + joint NVFP4 fused-sibling globals) per
+Linear from the probe's activation cache and persists them; the allocator
+consumes those scores directly and the validated frontier cache is assembled
+from the saved entries (`prismaquant.assemble_production_cache`) — the
+pipeline through export never materializes the full model. Stages that do
+require a full load (`build_production_cache`, `build_rtn_cache`,
+`production_recache`) now run a RAM preflight and fail in under a second
+with remediations instead of being OOM-killed mid-load.
+
 ---
 
 ## Supported formats
@@ -144,9 +156,16 @@ Hardware support:
 | MXFP4        | ✓ (CUTLASS)        | Marlin emu | ✓                  |
 | MXFP6        | ✓ (native)         | —          | ✗ (kernel pending) |
 | MXFP8 / FP8  | ✓ (CUTLASS)        | ✓          | ✓                  |
-| INT4 / INT8  | all NV             | all NV     | ✓ (Marlin)         |
+| INT4 / INT8  | all NV             | all NV     | ✗ (research-only)  |
 
 Recommended bundle for shipping today: `--formats NVFP4,MXFP8_E4M3,BF16`. The allocator is constraint-aware: it never picks a format vLLM can't serve.
+
+Note: `MXFP6_E3M2`, `MXFP6_E2M3`, `INT8_W8A16`, and `INT4_W4A16_g128` are
+registry research probes without a served-metadata reconciliation path in the
+native exporter (see `audit_findings.md` Finding 3 and `audit_questions.md`
+Q1) — vLLM may serve those *families* from other producers, but PrismaQuant
+exports of them are not validated end-to-end and the registry test marks them
+as explicit gaps.
 
 ---
 

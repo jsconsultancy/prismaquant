@@ -46,9 +46,15 @@ def test_grouped_kl_is_archived_and_blocked():
     # grouped-kl is now a fail-fast dispatch arm pointing at the archive.
     assert "archive/grouped_kl_2026-05-28" in script
     # It is no longer advertised as a valid COST_MODE in the catch-all error.
+    catch_all = [
+        line for line in script.splitlines()
+        if "ERROR: COST_MODE must be" in line
+    ]
+    assert catch_all, "catch-all COST_MODE error must exist"
+    assert "grouped" not in catch_all[0]
     assert (
-        "COST_MODE must be local, production-render-score, or production-render-staged"
-        in script
+        "COST_MODE must be local, production-render-score, "
+        "production-render-staged, or production-render-stream" in script
     )
     # The grouped-kl measurement invocation and its env knobs are gone.
     assert "prismaquant.grouped_kl_cost" not in script
