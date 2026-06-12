@@ -218,3 +218,30 @@ def test_save_mode_changes_shard_reuse_meta():
     saved = _expected_cost_shard_meta(**base, render_save_dir="/tmp/d")
     assert plain != saved, "score-only shards must not satisfy save-mode resume"
     assert saved.get("render_save") is True
+
+
+def test_is_visual_qname_convention():
+    from prismaquant.production_weight_cache import is_visual_qname
+
+    assert is_visual_qname("model.visual.blocks.0.attn.qkv")
+    assert is_visual_qname("visual.blocks.3.mlp.linear_fc1")
+    assert not is_visual_qname("model.layers.0.self_attn.q_proj")
+    assert not is_visual_qname("mtp.layers.0.self_attn.q_proj")
+    assert not is_visual_qname("model.layers.0.mlp.experts.gate_up_proj.3")
+
+
+def test_export_expected_keys_exempt_uncached_visual(monkeypatch):
+    """Uniform-stamped visual entries missing from the cache must not gate
+    export (it direct-packs them); probe-covered gaps still fail."""
+    from prismaquant import export_native_compressed as enc
+
+    monkeypatch.setattr(enc, "_production_cache_lookup_key", lambda q, f: None)
+    assignment = {
+        "model.visual.blocks.0.attn.qkv": "NVFP4",
+        "model.layers.0.mlp.experts.gate_up_proj": "NVFP4",
+        "model.layers.0.self_attn.q_proj": "NVFP4",
+        "model.layers.1.input_layernorm": "BF16",
+    }
+    keys, missing = enc._production_cache_expected_keys(assignment)
+    assert keys == []
+    assert missing == [("model.layers.0.self_attn.q_proj", "NVFP4")], missing

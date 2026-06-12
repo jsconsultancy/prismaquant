@@ -102,6 +102,20 @@ _UNCACHED_PACKED_EXPERT_RE = re.compile(
 )
 
 
+def is_visual_qname(qname: str) -> bool:
+    """True for visual-encoder Linears (e.g. ``model.visual.blocks...``).
+
+    Under text-only calibration the allocator uniform-stamps these via
+    ``--visual-format`` and they are never rendered into
+    activation-driven caches (no calibration activations exist for
+    them).  Cache consumers exempt them from coverage requirements:
+    export falls back to direct RTN packing, and KL validation drops
+    them outright — the replay teacher is text-staged, so visual
+    modules do not exist there and cannot affect measured KL.
+    """
+    return ".visual." in f".{qname}."
+
+
 def is_uncached_packed_expert_qname(qname: str) -> bool:
     """Return True for packed-MoE expert tensors not rendered by this cache.
 

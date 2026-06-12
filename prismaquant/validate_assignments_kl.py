@@ -737,6 +737,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         (label, load_assignment_json(path, base=base_assignment), str(path))
         for label, path in labeled_paths
     ]
+    # The replay teacher is text-staged (stage_text_only_under_work_root):
+    # visual-encoder modules do not exist in it and cannot affect measured
+    # KL.  Uniform-stamped visual entries (--visual-format) also have no
+    # production-cache renders under text-only calibration, so they must
+    # not gate cache prefetch (post-mortem 2026-06-12: 110 uniform NVFP4
+    # visual entries aborted KL validation at prefetch_assignment).
+    from prismaquant.production_weight_cache import is_visual_qname
+
+    filtered_assignments = []
+    for label, assignment, path in assignments:
+        kept = {q: f for q, f in assignment.items() if not is_visual_qname(q)}
+        dropped = len(assignment) - len(kept)
+        if dropped:
+            print(
+                f"[validate-kl] {label}: dropped {dropped} visual-encoder "
+                "entries (inert in text-only replay; export handles them "
+                "via direct packing)",
+                flush=True,
+            )
+        filtered_assignments.append((label, kept, path))
+    assignments = filtered_assignments
 
     device_str = _device_arg(args.device)
     device = require_cuda_hot_path("validate_assignments_kl", device_str)

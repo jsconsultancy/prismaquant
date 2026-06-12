@@ -941,7 +941,10 @@ def _production_cache_lookup_key(name: str, fmt: str):
 def _production_cache_expected_keys(
     assignment: dict[str, str],
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    from prismaquant.production_weight_cache import is_uncached_packed_expert_qname
+    from prismaquant.production_weight_cache import (
+        is_uncached_packed_expert_qname,
+        is_visual_qname,
+    )
 
     keys: list[tuple[str, str]] = []
     missing: list[tuple[str, str]] = []
@@ -952,6 +955,11 @@ def _production_cache_expected_keys(
         key = _production_cache_lookup_key(qname, cache_fmt)
         if key is None:
             if is_uncached_packed_expert_qname(qname):
+                continue
+            if is_visual_qname(qname):
+                # Uniform-stamped visual Linears have no activation-driven
+                # cache renders under text-only calibration; the exporter
+                # falls back to direct RTN packing for them.
                 continue
             missing.append((qname, cache_fmt))
         else:
