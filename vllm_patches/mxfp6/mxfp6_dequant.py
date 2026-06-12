@@ -165,3 +165,67 @@ def dequant_mxfp6(
             vals * scale.repeat_interleave(group_size, dim=-1)
         ).to(float_dtype)
     return out.reshape(*lead_shape, cols)
+
+
+def dequant_mxfp6_bytegather(
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+    variant: str,
+    float_dtype: torch.dtype,
+    group_size: int = OCP_MX_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Pure-torch twin of the Tier-2 Triton kernel's B-operand decode.
+
+    Implements EXACTLY the per-element index math and fused-exponent decode
+    that ``mxfp6_fused_moe_triton.fused_moe_kernel_mxfp6`` runs on the GPU:
+    code ``k`` is gathered from bytes ``(3k)//4`` and
+    ``min((3k)//4 + 1, 3*(k//4) + 2)`` of its row, shifted by ``(6k) % 8``,
+    and decoded as ``sign * mant * 2**(max(e,1) - bias - m_bits +
+    scale_byte - 127)`` (one exact power-of-two scaling; all intermediates
+    normal fp32). The suite pins this against :func:`dequant_mxfp6` so the
+    kernel formulas are covered by CPU tests; GPU kernel-vs-reference parity
+    is exercised in the derived image.
+
+    Test/reference helper — serving uses the Triton kernel itself.
+    """
+    if weight_packed.dtype != torch.uint8:
+        raise ValueError(
+            f"MXFP6 weight_packed must be uint8, got {weight_packed.dtype}"
+        )
+    if weight_scale.dtype != torch.uint8:
+        raise ValueError(
+            f"MXFP6 weight_scale must be uint8 E8M0, got {weight_scale.dtype}"
+        )
+    if variant not in FP6_VARIANTS:
+        raise ValueError(
+            f"unknown fp6 variant {variant!r}; expected one of "
+            f"{sorted(FP6_VARIANTS)}"
+        )
+    cols = weight_packed.shape[-1] * 4 // 3
+    if cols % group_size != 0:
+        raise ValueError(f"MXFP6 group_size={group_size} does not divide K={cols}")
+    if weight_scale.shape[-1] != cols // group_size:
+        raise ValueError(
+            f"MXFP6 scale shape {tuple(weight_scale.shape)} inconsistent with "
+            f"K={cols}, group_size={group_size}"
+        )
+    e_bits, m_bits = FP6_VARIANTS[variant]
+    bias = (1 << (e_bits - 1)) - 1
+    k = torch.arange(cols, device=weight_packed.device)
+    byte_lo = (k * 3) // 4
+    byte_hi = torch.minimum(byte_lo + 1, (k // 4) * 3 + 2)
+    code_shift = (k * 6) % 8
+
+    lo = weight_packed[..., byte_lo].to(torch.int32)
+    hi = weight_packed[..., byte_hi].to(torch.int32)
+    code = ((lo | (hi << 8)) >> code_shift) & 0x3F
+
+    scale_exp = weight_scale.to(torch.int32).repeat_interleave(group_size, dim=-1)
+    exp_field = (code >> m_bits) & ((1 << (5 - m_bits)) - 1)
+    mant = code & ((1 << m_bits) - 1)
+    mant = torch.where(exp_field == 0, mant, mant | (1 << m_bits))
+    mant = torch.where((code >> 5) == 1, -mant, mant)
+    pow2 = exp_field.clamp_min(1) - (bias + m_bits) + scale_exp - 127
+    return (mant.to(torch.float32) * torch.exp2(pow2.to(torch.float32))).to(
+        float_dtype
+    )

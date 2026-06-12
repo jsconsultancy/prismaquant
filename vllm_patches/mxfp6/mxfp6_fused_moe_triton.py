@@ -1,0 +1,454 @@
+# SPDX-License-Identifier: Apache-2.0
+# [mxfp6-patch] PrismaQuant spark-improvements MXFP6 Tier-2 serving kernels.
+"""Triton fused-MoE kernels with inline MXFP6 dequant (Tier-2).
+
+Keeps quark ``Pack_fp6`` expert weights PACKED in GPU memory (uint8, 4 fp6
+codes per 3 bytes along K, uint8 E8M0 group-32 scales) and decodes the
+B operand inside the GEMM K-loop. Residency for the fp6 share is therefore
+~6.5 bpp (6.25 weight + 0.25 scale) instead of Tier-1's 16 bpp BF16, and
+the MoE GEMMs read 6-bit weights from DRAM, which is the win on these
+bandwidth-bound shapes.
+
+Kernel structure is adapted from vLLM's ``fused_moe_kernel_gptq_awq``
+(the int4/int8 W-A16 group-scale MoE kernel) with the B-operand unpack
+replaced by the fp6 byte gather:
+
+- code ``k`` occupies bits ``[6k, 6k+6)`` of its 3-byte little-endian
+  triple, so ``byte_lo = (3k)//4``, ``shift = (6k) % 8``, and a second
+  byte (clamped inside the triple so the tensor tail is never over-read)
+  covers the codes that straddle a byte boundary;
+- the fp6 minifloat decode (quark semantics: subnormals at ``e == 0``,
+  no inf/nan codes) is fused with the E8M0 group scale into one exact
+  power-of-two scaling: ``value = sign * mant * 2**(max(e,1) - bias -
+  m_bits + scale_byte - 127)``. All intermediates are normal fp32, so
+  the result is bit-identical to the Tier-1 reference dequant
+  (``mxfp6_dequant.dequant_mxfp6``) ahead of the dot product.
+
+The pure-torch ``dequant_mxfp6_bytegather`` twin of this index/decode math
+lives in ``mxfp6_dequant.py`` and is pinned against the reference dequant
+by the CPU suite; GPU kernel-vs-reference parity is exercised by
+``tools/dgx_ops/mxfp6/tier2_gpu_check.py`` in the derived image.
+"""
+import torch
+
+from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fused_moe.activation import (
+    MoEActivation,
+    apply_moe_activation,
+)
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    moe_align_block_size,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_dequant import (  # noqa: E501
+    FP6_VARIANTS,
+    OCP_MX_BLOCK_SIZE,
+)
+from vllm.triton_utils import tl, triton
+
+__all__ = ["fused_experts_mxfp6"]
+
+
+@triton.jit
+def _write_zeros_to_output(
+    c_ptr,
+    stride_cm,
+    stride_cn,
+    pid_n,
+    N,
+    offs_token,
+    token_mask,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    compute_type: tl.constexpr,
+):
+    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type)
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
+    tl.store(c_ptrs, accumulator, mask=c_mask)
+
+
+@triton.jit
+def fused_moe_kernel_mxfp6(
+    # Pointers to matrices
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    b_scale_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    # Matrix dimensions. K is the LOGICAL reduction dim (fp6 codes per
+    # B row); the packed byte row is K * 3 // 4 long.
+    N: tl.constexpr,
+    K: tl.constexpr,
+    EM,
+    num_valid_tokens,
+    # Strides
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    stride_bse,
+    stride_bsk,
+    stride_bsn,
+    group_size: tl.constexpr,
+    # fp6 element variant (e3m2: MANT_BITS=2/EXP_BIAS=3; e2m3: 3/1)
+    MANT_BITS: tl.constexpr,
+    EXP_BIAS: tl.constexpr,
+    # Meta-parameters
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    top_k: tl.constexpr,
+    compute_type: tl.constexpr,
+):
+    """Fused-MoE GEMM with inline MXFP6 B-operand dequant.
+
+    A: activations (*, K) in compute dtype. B: packed fp6 expert stack
+    [E, N, K*3/4] uint8. b_scale: uint8 E8M0 [E, N, K/group_size].
+    C: output (M_padded, top_k, N). Token/expert bookkeeping is identical
+    to vLLM's ``fused_moe_kernel_gptq_awq``.
+    """
+    # The packed-byte pointer advance per K iteration must be integral and
+    # the intra-block byte-offset pattern stationary.
+    tl.static_assert(BLOCK_SIZE_K % 4 == 0)
+
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+        return
+    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+
+    off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if off_experts == -1:
+        # Expert not on this rank: write back zeros.
+        _write_zeros_to_output(
+            c_ptr,
+            stride_cm,
+            stride_cn,
+            pid_n,
+            N,
+            offs_token,
+            token_mask,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            compute_type,
+        )
+        return
+
+    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_ptrs = a_ptr + (
+        offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
+    )
+
+    # quark Pack_fp6 byte gather: only codes with k % 4 in {1, 2} straddle
+    # a byte boundary; byte_hi is clamped inside the 3-byte triple, so the
+    # duplicate byte is harmless (its bits are shifted/masked away) and the
+    # last byte of the tensor is never over-read.
+    byte_lo = (offs_k * 3) // 4
+    byte_hi = tl.minimum(byte_lo + 1, (offs_k // 4) * 3 + 2)
+    code_shift = (offs_k * 6) % 8
+
+    b_base = b_ptr + off_experts * stride_be + offs_bn[None, :] * stride_bn
+    b_lo_ptrs = b_base + byte_lo[:, None] * stride_bk
+    b_hi_ptrs = b_base + byte_hi[:, None] * stride_bk
+
+    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        k_remaining = K - k * BLOCK_SIZE_K
+        k_mask = offs_k < k_remaining
+
+        a = tl.load(
+            a_ptrs,
+            mask=token_mask[:, None] & (offs_k[None, :] < k_remaining),
+            other=0.0,
+        )
+        b_lo = tl.load(b_lo_ptrs, mask=k_mask[:, None], other=0)
+        b_hi = tl.load(b_hi_ptrs, mask=k_mask[:, None], other=0)
+        code = (
+            (b_lo.to(tl.int32) | (b_hi.to(tl.int32) << 8)) >> code_shift[:, None]
+        ) & 0x3F
+
+        b_scale_ptrs = (
+            b_scale_ptr
+            + off_experts * stride_bse
+            + offs_bn[None, :] * stride_bsn
+            + ((offs_k[:, None] + BLOCK_SIZE_K * k) // group_size) * stride_bsk
+        )
+        scale_exp = tl.load(b_scale_ptrs, mask=k_mask[:, None], other=0).to(tl.int32)
+
+        # fp6 minifloat decode fused with the E8M0 group scale. Masked-out
+        # lanes decode to exactly 0.0 (code 0 -> mant 0).
+        exp_field = (code >> MANT_BITS) & ((1 << (5 - MANT_BITS)) - 1)
+        mant = code & ((1 << MANT_BITS) - 1)
+        mant = tl.where(exp_field == 0, mant, mant | (1 << MANT_BITS))
+        mant = tl.where((code >> 5) == 1, -mant, mant)
+        pow2 = (
+            tl.maximum(exp_field, 1) - (EXP_BIAS + MANT_BITS) + scale_exp - 127
+        )
+        b = (mant.to(tl.float32) * tl.exp2(pow2.to(tl.float32))).to(compute_type)
+
+        accumulator = tl.dot(a, b, acc=accumulator)
+
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        b_lo_ptrs += (BLOCK_SIZE_K * 3 // 4) * stride_bk
+        b_hi_ptrs += (BLOCK_SIZE_K * 3 // 4) * stride_bk
+
+    if MUL_ROUTED_WEIGHT:
+        moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0)
+        accumulator = accumulator * moe_weight[:, None]
+
+    accumulator = accumulator.to(compute_type)
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
+    tl.store(c_ptrs, accumulator, mask=c_mask)
+
+
+def _mxfp6_moe_config(M: int) -> dict[str, int]:
+    """Block config, following vLLM's moe-wna16 Triton heuristics.
+
+    M is the pre-top_k token count. Small M (decode) favors a tall K tile;
+    larger batches favor output parallelism.
+    """
+    if M <= 20:
+        block_m = 16
+    elif M <= 40:
+        block_m = 32
+    else:
+        block_m = 64
+    if M == 1:
+        block_n, block_k = 32, 64
+    else:
+        block_n, block_k = 64, 32
+    return {
+        "BLOCK_SIZE_M": block_m,
+        "BLOCK_SIZE_N": block_n,
+        "BLOCK_SIZE_K": block_k,
+        "GROUP_SIZE_M": 1,
+    }
+
+
+def invoke_fused_moe_mxfp6_kernel(
+    A: torch.Tensor,
+    B_packed: torch.Tensor,
+    C: torch.Tensor,
+    B_scale: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    mul_routed_weight: bool,
+    top_k: int,
+    config: dict[str, int],
+    compute_type,
+    variant: str,
+) -> None:
+    e_bits, m_bits = FP6_VARIANTS[variant]
+    bias = (1 << (e_bits - 1)) - 1
+    K = A.size(1)
+    N = B_packed.size(1)
+    if B_packed.size(2) * 4 != K * 3:
+        raise ValueError(
+            f"packed fp6 byte rows {B_packed.size(2)} inconsistent with K={K}"
+        )
+    if B_scale.size(2) != K // OCP_MX_BLOCK_SIZE:
+        raise ValueError(
+            f"fp6 scale shape {tuple(B_scale.shape)} inconsistent with K={K}"
+        )
+    assert topk_weights is not None or not mul_routed_weight
+    assert sorted_token_ids.stride(0) == 1
+
+    num_tokens = A.size(0) * top_k
+    EM = sorted_token_ids.size(0)
+    if A.size(0) < config["BLOCK_SIZE_M"]:
+        # Small-batch: top_k ids of a token are unique, so the number of
+        # populated blocks is bounded by A.size(0) * top_k.
+        EM = min(EM, A.size(0) * top_k * config["BLOCK_SIZE_M"])
+    grid = lambda META: (  # noqa: E731
+        triton.cdiv(EM, META["BLOCK_SIZE_M"])
+        * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+    )
+
+    fused_moe_kernel_mxfp6[grid](
+        A,
+        B_packed,
+        C,
+        B_scale,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        N,
+        K,
+        EM,
+        num_tokens,
+        A.stride(0),
+        A.stride(1),
+        B_packed.stride(0),
+        B_packed.stride(2),
+        B_packed.stride(1),
+        C.stride(1),
+        C.stride(2),
+        B_scale.stride(0),
+        B_scale.stride(2),
+        B_scale.stride(1),
+        group_size=OCP_MX_BLOCK_SIZE,
+        MANT_BITS=m_bits,
+        EXP_BIAS=bias,
+        MUL_ROUTED_WEIGHT=mul_routed_weight,
+        top_k=top_k,
+        compute_type=compute_type,
+        **config,
+    )
+
+
+_COMPUTE_TYPES = {
+    torch.bfloat16: "bfloat16",
+    torch.float16: "float16",
+    torch.float32: "float32",
+}
+
+
+def fused_experts_mxfp6(
+    hidden_states: torch.Tensor,
+    w13_packed: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    variant: str,
+    activation: MoEActivation | str = MoEActivation.SILU,
+    apply_router_weight_on_input: bool = False,
+    global_num_experts: int = -1,
+    expert_map: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused MoE over packed MXFP6 experts (W6A16, inline dequant).
+
+    Orchestration mirrors vLLM's ``fused_experts_impl``: align tokens to
+    expert blocks, GEMM1 (w13), gated activation, GEMM2 (w2), weighted sum
+    over top_k. Activations stay in the model compute dtype throughout.
+    """
+    if isinstance(activation, str):
+        activation = MoEActivation.from_str(activation)
+    if variant not in FP6_VARIANTS:
+        raise ValueError(
+            f"unknown fp6 variant {variant!r}; expected one of "
+            f"{sorted(FP6_VARIANTS)}"
+        )
+    for name, t in (
+        ("w13_packed", w13_packed),
+        ("w2_packed", w2_packed),
+        ("w13_scale", w13_scale),
+        ("w2_scale", w2_scale),
+    ):
+        if t.dtype != torch.uint8:
+            raise ValueError(f"{name} must be uint8, got {t.dtype}")
+        if t.stride(-1) != 1:
+            raise ValueError(f"{name} must be contiguous along its last dim")
+    if hidden_states.dtype not in _COMPUTE_TYPES:
+        raise ValueError(f"unsupported activation dtype {hidden_states.dtype}")
+    assert hidden_states.is_contiguous(), "hidden_states must be contiguous"
+    assert hidden_states.size(1) == w13_packed.size(2) * 4 // 3, (
+        f"hidden size mismatch: {hidden_states.size(1)} vs packed "
+        f"{w13_packed.size(2)} bytes"
+    )
+    assert topk_weights.size() == topk_ids.size(), "topk shape mismatch"
+
+    num_tokens, K = hidden_states.size()
+    E, N, _ = w13_packed.size()
+    if global_num_experts == -1:
+        global_num_experts = E
+    top_k_num = topk_ids.size(1)
+    M = num_tokens
+
+    config = _mxfp6_moe_config(M)
+    compute_type = getattr(tl, _COMPUTE_TYPES[hidden_states.dtype])
+
+    # cache1 and cache3 can share storage: cache1 is consumed by the
+    # activation before cache3 is written.
+    cache13 = torch.empty(
+        M * top_k_num * max(N, K),
+        device=hidden_states.device,
+        dtype=hidden_states.dtype,
+    )
+    intermediate_cache1 = cache13[: M * top_k_num * N].view(M, top_k_num, N)
+    intermediate_cache3 = cache13[: M * top_k_num * K].view(M, top_k_num, K)
+    act_out_dim = N // 2 if activation.is_gated else N
+    intermediate_cache2 = torch.empty(
+        (M * top_k_num, act_out_dim),
+        device=hidden_states.device,
+        dtype=hidden_states.dtype,
+    )
+    out_hidden_states = torch.empty_like(hidden_states)
+
+    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+        topk_ids,
+        config["BLOCK_SIZE_M"],
+        global_num_experts,
+        expert_map,
+        ignore_invalid_experts=True,
+    )
+
+    invoke_fused_moe_mxfp6_kernel(
+        hidden_states,
+        w13_packed,
+        intermediate_cache1,
+        w13_scale,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        mul_routed_weight=apply_router_weight_on_input,
+        top_k=top_k_num,
+        config=config,
+        compute_type=compute_type,
+        variant=variant,
+    )
+
+    apply_moe_activation(
+        activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+    )
+
+    if expert_map is not None:
+        intermediate_cache3.zero_()
+
+    invoke_fused_moe_mxfp6_kernel(
+        intermediate_cache2,
+        w2_packed,
+        intermediate_cache3,
+        w2_scale,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        mul_routed_weight=not apply_router_weight_on_input,
+        top_k=1,
+        config=config,
+        compute_type=compute_type,
+        variant=variant,
+    )
+
+    ops.moe_sum(intermediate_cache3, out_hidden_states)
+
+    return out_hidden_states

@@ -1,21 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
-# [mxfp6-patch] PrismaQuant spark-improvements MXFP6 Tier-1 bridge (MoE).
-"""compressed-tensors W6A16 MXFP6 FusedMoE method (Tier-1 dequant bridge).
+# [mxfp6-patch] PrismaQuant spark-improvements MXFP6 serving bridge (MoE).
+"""compressed-tensors W6A16 MXFP6 FusedMoE method (Tier-1 + Tier-2).
 
 Loads PrismaQuant packed-expert MXFP6 tensors — quark ``Pack_fp6`` bytes
 (``w13_weight_packed`` ``[E, 2I, H*3/4]`` / ``w2_weight_packed``
-``[E, H, I*3/4]``, uint8) plus uint8 E8M0 group-32 scales — dequantizes the
-experts ONCE to the model compute dtype, then behaves exactly like
-``UnquantizedFusedMoEMethod`` (which this class subclasses): kernel
-selection, quant config, apply paths are all inherited unchanged.
+``[E, H, I*3/4]``, uint8) plus uint8 E8M0 group-32 scales — and serves them
+one of two ways:
 
-RESEARCH-SERVING ONLY: expert residency and throughput equal the BF16
-model. TP > 1 sharding of the packed ``w2`` input dim is untested.
+- **Tier-1 (default)**: dequantize the experts ONCE to the model compute
+  dtype at load, then behave exactly like ``UnquantizedFusedMoEMethod``
+  (which this class subclasses). Memory residency and throughput equal the
+  BF16 model.
+- **Tier-2 (``PRISMAQUANT_MXFP6_TIER2=1``)**: keep the packed bytes + E8M0
+  scales resident on the GPU and run the Triton inline-dequant fused-MoE
+  kernels (``mxfp6_fused_moe_triton``). ~6.5 bpp expert residency; the MoE
+  GEMMs read 6-bit weights. The dequant math is bit-identical to Tier-1's
+  (same exact power-of-two scaling), so output quality is unchanged up to
+  GEMM accumulation order.
+
+Tier-2 deliberately does NOT build the parent's unquantized moe_kernel
+(there are no BF16 expert weights to hand it); with ``moe_kernel is None``
+the FusedMoE layer treats this method like vLLM's own
+``CompressedTensorsWNA16MoEMethod`` (functional ``apply`` path), which is
+why ``maybe_make_prepare_finalize`` / ``is_monolithic`` are pinned below.
+
+RESEARCH-SERVING NOTE: TP > 1 sharding of the packed ``w2`` input dim is
+untested in both tiers.
 """
+import os
+
 import torch
 
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+    FusedMoEMethodBase,
+)
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
@@ -28,9 +48,15 @@ from vllm.model_executor.utils import set_weight_attrs
 
 __all__ = ["CompressedTensorsW6A16Mxfp6MoEMethod"]
 
+_TIER2_ENV = "PRISMAQUANT_MXFP6_TIER2"
+
+
+def _tier2_enabled() -> bool:
+    return os.environ.get(_TIER2_ENV, "0") == "1"
+
 
 class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
-    """MXFP6 packed experts -> load-time dequant -> unquantized MoE."""
+    """MXFP6 packed experts: Tier-1 load-time dequant or Tier-2 packed serve."""
 
     def __init__(self, moe: FusedMoEConfig, variant: str):
         if variant not in FP6_VARIANTS:
@@ -40,6 +66,7 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
             )
         super().__init__(moe)
         self.variant = variant
+        self.tier2 = _tier2_enabled()
 
     def create_weights(
         self,
@@ -117,6 +144,24 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
         set_weight_attrs(w2_weight_scale, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.tier2:
+            # Tier-2: experts stay packed. No parent kernel setup — apply()
+            # below runs the Triton inline-dequant path directly. The packed
+            # params keep their storage addresses (CUDA-graph safe).
+            for name in (
+                "w13_weight_packed",
+                "w13_weight_scale",
+                "w2_weight_packed",
+                "w2_weight_scale",
+            ):
+                param = getattr(layer, name)
+                if param.stride(-1) != 1:
+                    raise ValueError(
+                        f"MXFP6 Tier-2 requires {name} contiguous along its "
+                        f"last dim, got strides {param.stride()}"
+                    )
+            return
+
         w13 = dequant_mxfp6(
             layer.w13_weight_packed.data,
             layer.w13_weight_scale.data,
@@ -138,3 +183,78 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
         # From here the layer is indistinguishable from a BF16 checkpoint
         # load; the parent owns kernel setup and all apply paths.
         super().process_weights_after_loading(layer)
+
+    # --- Tier-2 layer-protocol pins -------------------------------------
+    # With moe_kernel left None, FusedMoE.maybe_init_modular_kernel falls
+    # through to maybe_make_prepare_finalize (the parent raises there) and
+    # is_monolithic falls through to the parent's experts_cls heuristic
+    # (whose backend pick assumed BF16 weights). Pin both to the plain
+    # functional-apply contract that vLLM's WNA16 MoE method uses.
+
+    def maybe_make_prepare_finalize(self, routing_tables=None):
+        if self.tier2:
+            return FusedMoEMethodBase.maybe_make_prepare_finalize(
+                self, routing_tables
+            )
+        return super().maybe_make_prepare_finalize(routing_tables)
+
+    @property
+    def is_monolithic(self) -> bool:
+        if self.tier2:
+            return False
+        return super().is_monolithic
+
+    def select_gemm_impl(self, prepare_finalize, layer):
+        if self.tier2:
+            raise NotImplementedError(
+                "MXFP6 Tier-2 does not support DP/EP all2all prepare-finalize "
+                "(single-GPU serving only)"
+            )
+        return super().select_gemm_impl(prepare_finalize, layer)
+
+    def apply_monolithic(self, layer, x, router_logits, input_ids=None):
+        if self.tier2:
+            raise RuntimeError(
+                "MXFP6 Tier-2 is not a monolithic MoE method; apply() with "
+                "precomputed topk is the only supported path"
+            )
+        return super().apply_monolithic(layer, x, router_logits, input_ids)
+
+    def apply(
+        self,
+        layer,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if not self.tier2:
+            return super().apply(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                shared_experts,
+                shared_experts_input,
+            )
+        # Shared experts are handled by the MoE runner for methods without
+        # an internal modular kernel (same contract as vLLM's WNA16 method).
+        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+            fused_experts_mxfp6,
+        )
+
+        return fused_experts_mxfp6(
+            x,
+            layer.w13_weight_packed,
+            layer.w2_weight_packed,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            variant=self.variant,
+            activation=layer.activation,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+        )

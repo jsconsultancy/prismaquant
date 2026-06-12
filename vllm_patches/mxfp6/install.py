@@ -2,8 +2,8 @@
 # [mxfp6-patch] PrismaQuant spark-improvements MXFP6 Tier-1 bridge installer.
 """Overlay the MXFP6 W6A16 compressed-tensors scheme onto an installed vLLM.
 
-Python-only: copies two scheme files into vLLM's compressed_tensors schemes
-package and applies three anchor-verified text insertions to
+Python-only: copies the scheme/kernel files into vLLM's compressed_tensors
+packages and applies anchor-verified text insertions to
 ``compressed_tensors.py`` (import, ``_is_mxfp6`` predicate, dispatch branch).
 Idempotent — re-running on a patched tree refreshes the copied files and
 leaves the insertions alone. Any missing anchor aborts loudly: this patch is
@@ -22,6 +22,17 @@ import sys
 from pathlib import Path
 
 MARKER = "[mxfp6-patch]"
+
+# (filename, destination package) pairs; "schemes" is the compressed_tensors
+# schemes package, "moe" the compressed_tensors_moe package. Pinned by
+# tests/test_vllm_patches_mxfp6.py so the Tier-2 kernel module cannot be
+# dropped from the overlay silently.
+COPY_SPECS = (
+    ("mxfp6_dequant.py", "schemes"),
+    ("compressed_tensors_w6a16_mxfp6.py", "schemes"),
+    ("mxfp6_fused_moe_triton.py", "schemes"),
+    ("compressed_tensors_moe_w6a16_mxfp6.py", "moe"),
+)
 
 IMPORT_ANCHOR = (
     "from compressed_tensors.config import CompressionFormat, "
@@ -132,10 +143,9 @@ def main() -> None:
         sys.exit(f"[mxfp6-install] FATAL: unexpected vLLM tree at {vllm_root}")
 
     here = Path(__file__).resolve().parent
-    copies = (
-        ("mxfp6_dequant.py", schemes_dir),
-        ("compressed_tensors_w6a16_mxfp6.py", schemes_dir),
-        ("compressed_tensors_moe_w6a16_mxfp6.py", moe_dir),
+    dest_dirs = {"schemes": schemes_dir, "moe": moe_dir}
+    copies = tuple(
+        (fname, dest_dirs[dest_key]) for fname, dest_key in COPY_SPECS
     )
     for fname, dst_dir in copies:
         src = here / fname
@@ -185,7 +195,15 @@ def main() -> None:
         )
 
         assert CompressedTensorsW6A16Mxfp6MoEMethod is not None
-        print("[mxfp6-install] verify-import OK: _is_mxfp6 + MoE method present")
+        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+            fused_experts_mxfp6,
+        )
+
+        assert fused_experts_mxfp6 is not None
+        print(
+            "[mxfp6-install] verify-import OK: _is_mxfp6 + MoE method + "
+            "Tier-2 Triton kernel module present"
+        )
 
     print("[mxfp6-install] done")
 
