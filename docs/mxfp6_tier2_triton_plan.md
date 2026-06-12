@@ -1,6 +1,15 @@
 # MXFP6 Tier-2: Triton inline-dequant serving (project brief)
 
-Status: NOT STARTED — handoff brief for a fresh session. 2026-06-12.
+Status: **SHIPPED 2026-06-12** — see the Tier-2 section in
+`docs/fork_spark_improvements_2026-06-12.md` for implementation +
+measured results. Outcome vs the gates below: residency 30.1 GiB on the
+pure-fp6 artifact (target 35-40) and 25.2 GiB on p506mix; tools 6/6 and
+MTP within noise on both; p506mix TPS 59.3/135.4/200.1 — conc 1/4 inside
+the ~15%-of-native target (−8.8%/−11.1%), conc 8 at −20.3% (was −25.2%
+Tier-1; block-config tuning headroom remains). Packing fork resolved as
+option (a): on-disk 3-byte layout kept in GPU memory, per-element
+two-byte gather in-kernel. Kernel-vs-reference dequant pinned BIT-EXACT
+on GPU; suite 627 passed.
 
 ## Goal
 

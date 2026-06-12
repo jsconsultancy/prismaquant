@@ -186,3 +186,58 @@ never picks MXFP8 when MXFP6 is on the menu; (2) acceptance scales with
 expert precision (67.2 → 67.8 → 69.7); (3) the remaining TPS gap on
 MXFP6-bearing artifacts is purely the Tier-1 dequant (BF16 GEMMs on the
 fp6 share) and closes when a CUTLASS fp6 GEMM lands upstream.
+
+## MXFP6 Tier-2: Triton inline-dequant serving (added 2026-06-12, third session)
+
+Closes the Tier-1 "BF16 residency" cost: behind `PRISMAQUANT_MXFP6_TIER2=1`
+the FusedMoE experts stay PACKED on the GPU (quark `Pack_fp6` bytes + uint8
+E8M0 scales, ~6.5 bpp) and are dequantized inline in Triton fused-MoE
+kernels (`vllm_patches/mxfp6/mxfp6_fused_moe_triton.py`, JIT only — no AOT
+builds; derived image stays COPY-only). Tier-1 remains the default and the
+dense-Linear path.
+
+1. **Kernel** — adapted from vLLM's `fused_moe_kernel_gptq_awq` (the
+   int4/int8 W-A16 template): the on-disk 3-byte/4-code packing is kept
+   verbatim in GPU memory (fork option (a) — no repack, exact 6.25+0.25
+   bpp); code `k` is gathered from bytes `(3k)//4` and a clamped neighbor,
+   shifted by `(6k)%8`; the fp6 minifloat decode is fused with the E8M0
+   scale into one exact power-of-two scaling (`sign * mant *
+   2**(max(e,1)-bias-m_bits+scale_byte-127)`), so the in-kernel B operand
+   is bit-identical to Tier-1's dequant. Orchestration mirrors
+   `fused_experts_impl` (moe_align_block_size → GEMM1 → silu_and_mul →
+   GEMM2 → moe_sum); wna16-style block configs.
+2. **Wiring** — `CompressedTensorsW6A16Mxfp6MoEMethod` keeps packed params
+   in `process_weights_after_loading` and overrides `apply` to
+   `fused_experts_mxfp6`; with `moe_kernel=None` the layer treats it like
+   vLLM's WNA16 MoE method, so `maybe_make_prepare_finalize` /
+   `is_monolithic` / `apply_monolithic` are pinned for that path (DP/EP
+   prepare-finalize explicitly unsupported; single-GPU serving).
+3. **Pinning** — CPU: `dequant_mxfp6_bytegather` (pure-torch twin of the
+   kernel's gather/decode) bit-exact vs the reference dequant, including a
+   full 64-code × 4-sub-position × scale-byte sweep; installer
+   `COPY_SPECS` + env-gate wiring pinned. Suite: **627 passed** (621
+   prior + 6 new). GPU (derived image, `tier2_gpu_check.py`): fp32
+   identity-GEMM makes the kernel's inline dequant directly comparable —
+   **bit-exact** vs `dequant_mxfp6` across variants/configs/uneven-K/
+   multi-expert routing; end-to-end `fused_experts_mxfp6` within 2-5e-3
+   rel-L2 of the Tier-1 serve math (bf16 accumulation order).
+4. **Results** (same harness: candidate-bench-mxfp6-tier2.sh, kv fp8,
+   MTP k=3; CUDA graphs FULL_AND_PIECEWISE captured cleanly):
+
+| artifact | tier | resident | tools | MTP acc | TPS 1/4/8 |
+|---|---|---|---|---|---|
+| MXFP6-pure 6.3 | Tier-1 | ~72 GiB (BF16) | 6/6 | 69.7% | 48.4/81.9/132.0 |
+| MXFP6-pure 6.3 | **Tier-2** | **30.1 GiB** | 6/6 | 68.5% | **50.0/96.1/149.4** |
+| p506mix 4.981  | Tier-1 | ~31 GiB | 6/6 | 67.8% | 57.9/128.9/187.8 |
+| p506mix 4.981  | **Tier-2** | **25.2 GiB** | 6/6 | 68.9% | **59.3/135.4/200.1** |
+| PQ-5.06 native (ref) | — | ~22 GiB | 6/6 | 67.2% | 65.0/152.3/251.2 |
+
+Reading: Tier-2 strictly dominates Tier-1 — faster at every concurrency
+(+13-17% on the pure artifact at conc 4/8) while serving the pure-fp6 35B
+at 30 GiB instead of ~72 (KV pool grows 47.5 GiB at util 0.7). Quality
+unchanged (tools 6/6 both; MTP within run noise — 68.5/68.9 vs 69.7/67.8;
+weight math is bit-identical). Success-gate check vs PQ-5.06 native on
+p506mix: conc 1 −8.8% and conc 4 −11.1% (inside the ~15% target), conc 8
+−20.3% (outside; was −25.2% under Tier-1) — large-batch tail is block-
+config tuning headroom (GROUP_SIZE_M/num_warps/BLOCK_K for prefill-heavy
+M), not format overhead. Residency target (~35-40 GiB) beaten at 30.1 GiB.

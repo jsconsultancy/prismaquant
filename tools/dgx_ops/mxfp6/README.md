@@ -1,4 +1,4 @@
-# DGX operational scripts — MXFP6 Tier-1 bridge (2026-06-12)
+# DGX operational scripts — MXFP6 Tier-1 bridge + Tier-2 kernels (2026-06-12)
 
 Source-of-truth copies of the scripts that ran the MXFP6 bridge work on the
 DGX Spark. The Windows checkout is the repository; these execute on the DGX
@@ -16,6 +16,9 @@ exists).
 | `serve_smoke.sh` | `/home/jason/dq-runs/mxfp6/` | Serves the 0.8B smoke export on :8083 in the derived image. |
 | `launch-qwopus-mxfp6.sh` | `/home/jason/dq-runs/` | Qwopus3.6-35B-A3B MXFP6 production-quality run (FORMATS=MXFP6_E3M2,MXFP6_E2M3,MXFP8_E4M3,BF16, TARGET_BITS=6.4, TARGET_PROFILE=vllm_packed_moe_mxfp6, probe + MXFP8 render-cache hardlinked from the v2 run dir). |
 | `candidate-bench-mxfp6.sh` | `/home/jason/` | `candidate-bench.sh` variant: serves the candidate in the DERIVED image (`dgx-vllm-eugr-nightly-mxfp6:latest`) and does NOT restart production on exit. Same battery: tool_test.py 6-case + vllm_bench.py TPS/MTP. |
+| `tier2_cpu_check.py` | `/home/jason/dq-runs/mxfp6/` | CPU check in the DERIVED image: with `PRISMAQUANT_MXFP6_TIER2=1` the MoE method keeps packed params resident, builds no unquantized kernel, pins `is_monolithic`/`maybe_make_prepare_finalize`/`apply_monolithic`, and the bytegather twin matches the reference dequant; negative control with the knob off. |
+| `tier2_gpu_check.py` | `/home/jason/dq-runs/mxfp6/` | GPU parity in the DERIVED image (`--gpus all`): (1) fp32 identity-activation GEMM makes the Triton kernel's inline dequant BIT-EXACT comparable vs `dequant_mxfp6` — both variants, both block configs, uneven K tail, multi-expert routing; (2) `fused_experts_mxfp6` end-to-end vs a torch emulation of the Tier-1 serve math (observed relL2 2-5e-3 = bf16 accumulation noise). |
+| `candidate-bench-mxfp6-tier2.sh` | `/home/jason/` | Tier-2 bench variant: adds `-e PRISMAQUANT_MXFP6_TIER2=1` + residency evidence capture (host free before/after ready, docker stats, vLLM weight-load lines) before the standard battery. |
 
 Sync direction: edit here, push with the standard tar-over-ssh loop (or scp a
 single file). Anything authored ad hoc on the DGX must be copied back here in
