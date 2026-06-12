@@ -69,6 +69,33 @@ DISPATCH_INSERT = """        if self._is_mxfp6(weight_quant):  # [mxfp6-patch]
 
 """
 
+MOE_DISPATCH_ANCHOR = "        if quant_config._is_mxfp4(weight_quant):"
+MOE_DISPATCH_INSERT = """        if quant_config._is_mxfp6(weight_quant):  # [mxfp6-patch]
+            from .compressed_tensors_moe_w6a16_mxfp6 import (
+                CompressedTensorsW6A16Mxfp6MoEMethod,
+            )
+
+            if input_quant is not None:
+                raise ValueError(
+                    "MXFP6 Tier-1 MoE bridge is weight-only (W6A16); got an "
+                    "input_activations quantization entry"
+                )
+            if format == "mxfp6-e3m2-pack-quantized":
+                variant = "fp6_e3m2"
+            elif format == "mxfp6-e2m3-pack-quantized":
+                variant = "fp6_e2m3"
+            else:
+                raise ValueError(
+                    "MXFP6 MoE weights need an explicit "
+                    "mxfp6-{e3m2,e2m3}-pack-quantized format string to "
+                    f"select the fp6 element variant; got {format!r}"
+                )
+            return CompressedTensorsW6A16Mxfp6MoEMethod(
+                layer.moe_config, variant
+            )
+
+"""
+
 
 def _insert_once(content: str, anchor: str, insert: str, label: str) -> str:
     count = content.count(anchor)
@@ -94,14 +121,25 @@ def main() -> None:
     vllm_root = Path(vllm.__file__).resolve().parent
     ct_dir = vllm_root / "model_executor/layers/quantization/compressed_tensors"
     schemes_dir = ct_dir / "schemes"
+    moe_dir = ct_dir / "compressed_tensors_moe"
     ct_py = ct_dir / "compressed_tensors.py"
-    if not schemes_dir.is_dir() or not ct_py.is_file():
+    moe_py = moe_dir / "compressed_tensors_moe.py"
+    if (
+        not schemes_dir.is_dir()
+        or not ct_py.is_file()
+        or not moe_py.is_file()
+    ):
         sys.exit(f"[mxfp6-install] FATAL: unexpected vLLM tree at {vllm_root}")
 
     here = Path(__file__).resolve().parent
-    for fname in ("mxfp6_dequant.py", "compressed_tensors_w6a16_mxfp6.py"):
+    copies = (
+        ("mxfp6_dequant.py", schemes_dir),
+        ("compressed_tensors_w6a16_mxfp6.py", schemes_dir),
+        ("compressed_tensors_moe_w6a16_mxfp6.py", moe_dir),
+    )
+    for fname, dst_dir in copies:
         src = here / fname
-        dst = schemes_dir / fname
+        dst = dst_dir / fname
         shutil.copyfile(src, dst)
         py_compile.compile(str(dst), doraise=True)
         print(f"[mxfp6-install] copied {fname} -> {dst}")
@@ -121,6 +159,20 @@ def main() -> None:
         py_compile.compile(str(ct_py), doraise=True)
         print(f"[mxfp6-install] patched {ct_py}")
 
+    moe_content = moe_py.read_text(encoding="utf-8")
+    if MARKER in moe_content:
+        print(f"[mxfp6-install] {moe_py.name} already patched; insertions kept")
+    else:
+        moe_content = _insert_once(
+            moe_content,
+            MOE_DISPATCH_ANCHOR,
+            MOE_DISPATCH_INSERT,
+            "MoE dispatch branch",
+        )
+        moe_py.write_text(moe_content, encoding="utf-8")
+        py_compile.compile(str(moe_py), doraise=True)
+        print(f"[mxfp6-install] patched {moe_py}")
+
     if args.verify_import:
         from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
             CompressedTensorsConfig,
@@ -128,7 +180,12 @@ def main() -> None:
 
         if not hasattr(CompressedTensorsConfig, "_is_mxfp6"):
             sys.exit("[mxfp6-install] FATAL: _is_mxfp6 missing after patch")
-        print("[mxfp6-install] verify-import OK: _is_mxfp6 present")
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w6a16_mxfp6 import (  # noqa: E501
+            CompressedTensorsW6A16Mxfp6MoEMethod,
+        )
+
+        assert CompressedTensorsW6A16Mxfp6MoEMethod is not None
+        print("[mxfp6-install] verify-import OK: _is_mxfp6 + MoE method present")
 
     print("[mxfp6-install] done")
 

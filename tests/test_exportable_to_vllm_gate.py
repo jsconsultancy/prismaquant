@@ -49,3 +49,20 @@ def test_research_profile_unaffected():
         assert _allowed_format(
             "research", "model.layers.0.self_attn.q_proj", fmt
         ), fmt
+
+
+def test_mxfp6_expert_gating_split_between_stock_and_derived_profiles():
+    # Stock vllm_packed_moe must keep denying MXFP6 for packed experts (the
+    # unpatched image has no MXFP6 MoE method); the derived-image profile
+    # widens exactly that rule. Dense Linears allow MXFP6 in both.
+    expert_name = "model.layers.0.mlp.experts.gate_up_proj"
+    dense_name = "model.layers.0.self_attn.q_proj"
+    for fmt in TIER1_RESEARCH_SERVING:
+        assert not _allowed_format("vllm_packed_moe", expert_name, fmt), fmt
+        assert _allowed_format("vllm_packed_moe_mxfp6", expert_name, fmt), fmt
+        assert _allowed_format("vllm_packed_moe", dense_name, fmt), fmt
+        assert _allowed_format("vllm_packed_moe_mxfp6", dense_name, fmt), fmt
+    # the derived profile keeps the other vllm_packed_moe constraints
+    assert not _allowed_format("vllm_packed_moe_mxfp6", dense_name, "MXFP4")
+    assert not _allowed_format(
+        "vllm_packed_moe_mxfp6", expert_name, "MXFP8_E5M2")

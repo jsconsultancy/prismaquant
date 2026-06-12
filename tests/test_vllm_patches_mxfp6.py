@@ -74,3 +74,26 @@ def test_patch_dequant_fails_fast_on_bad_inputs():
         mod.dequant_mxfp6(wp, ws, "fp6_e4m1", torch.float32)
     with pytest.raises(ValueError):
         mod.unpack_fp6_codes(wp.to(torch.int32))
+
+
+def test_patch_dequant_matches_exporter_for_packed_experts_3d():
+    # MoE expert tensors are [E, M, N*3/4] + [E, M, N/32]; the patch dequant
+    # must reproduce the exporter's per-expert bytes contract on the batched
+    # layout exactly (last-dim group semantics, expert-independent scales).
+    from prismaquant.export_native_compressed import (
+        quantize_dequantize_mxfp6_packed,
+    )
+    mod = _load_patch_module()
+    torch.manual_seed(21)
+    E_, M, N = 3, 8, 96
+    W = torch.randn(E_, M, N) * 1.5
+    for fmt, variant in _VARIANT.items():
+        wp, ws = quantize_dequantize_mxfp6_packed(W, fmt)
+        assert tuple(wp.shape) == (E_, M, N * 3 // 4)
+        assert tuple(ws.shape) == (E_, M, N // 32)
+        served = mod.dequant_mxfp6(wp, ws, variant, torch.float32)
+        # reference: dequant each expert through the 2D path
+        per_expert = torch.stack([
+            _mxfp6_dequantize_2d(wp[e], ws[e], fmt) for e in range(E_)
+        ])
+        assert torch.equal(served, per_expert), fmt

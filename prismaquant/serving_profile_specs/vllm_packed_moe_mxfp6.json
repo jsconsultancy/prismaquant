@@ -1,0 +1,48 @@
+{
+  "schema": "prismaquant.serving_profile.v1",
+  "id": "vllm_packed_moe_mxfp6",
+  "runtime": "vllm",
+  "extends": ["research"],
+  "description": "vllm_packed_moe constraints widened with the MXFP6 Tier-1 dequant bridge. REQUIRES the fork-derived serving image (dgx-vllm-eugr-nightly-mxfp6); research serving only — MXFP6 weights (dense and packed experts) dequantize to BF16 at load, so memory residency and throughput equal the BF16 model. Profile rules restate vllm_packed_moe's because format_rules AND together across extends: a child cannot widen a base allow-list.",
+  "runtime_packages": [
+    {
+      "id": "flashinfer",
+      "module": "flashinfer",
+      "version": "0.6.8.post1",
+      "pip_packages": ["flashinfer-python", "flashinfer-cubin"],
+      "env": {
+        "FLASHINFER_DISABLE_VERSION_CHECK": "1"
+      },
+      "optional": true
+    }
+  ],
+  "format_rules": [
+    {
+      "id": "packed_moe_expert_formats_mxfp6",
+      "when": {
+        "regex": "(^|[.])(?:mlp[.]|moe[.])?experts([.]|$)"
+      },
+      "allow_formats": ["NVFP4", "MXFP4", "MXFP8_E4M3", "FP8_E4M3", "BF16", "MXFP6_E3M2", "MXFP6_E2M3"],
+      "reason": "profile_mismatch",
+      "detail": "vllm_packed_moe expert set + MXFP6 via the fork's CompressedTensorsW6A16Mxfp6MoEMethod (load-time dequant; derived image only)"
+    },
+    {
+      "id": "dense_formats_without_vllm_fast_path",
+      "when": {
+        "not_regex": "(^|[.])(?:mlp[.]|moe[.])?experts([.]|$)"
+      },
+      "deny_formats": ["MXFP4", "MXFP8_E5M2", "FP8_E5M2"],
+      "reason": "profile_mismatch",
+      "detail": "This format is not enabled for dense Linears in the selected vLLM serving profile"
+    }
+  ],
+  "shape_rules": [
+    {
+      "id": "mxfp6_group32_divisibility",
+      "formats": ["MXFP6_E3M2", "MXFP6_E2M3"],
+      "in_features_multiple_of": 32,
+      "reason": "kernel_shape",
+      "detail": "MXFP6 packing requires the contraction dim divisible by the 32-value MX block (24 packed bytes per group)"
+    }
+  ]
+}
