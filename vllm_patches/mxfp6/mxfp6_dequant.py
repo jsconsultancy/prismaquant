@@ -80,6 +80,27 @@ def unpack_fp6_codes(packed: torch.Tensor) -> torch.Tensor:
     return codes.reshape(*packed.shape[:-1], packed.shape[-1] // 3 * 4)
 
 
+def _decode_fp6_int32(codes: torch.Tensor, variant: str) -> torch.Tensor:
+    """Bit-shift decode of int32 fp6 codes to float32 (quark semantics).
+
+    Shifts exponent+mantissa into an fp32 word (subnormals at e == 0 map
+    onto fp32 subnormals), places the sign at bit 31, then rescales by
+    ``2**(127 - bias)`` — verbatim amd-quark ``Pack_fp6.unpack`` math.
+    Pure int32/float32: no int64 tensors, no gather table.
+    """
+    e_bits, m_bits = FP6_VARIANTS[variant]
+    bias = (1 << (e_bits - 1)) - 1
+    word = ((codes & 0x1F) << (23 - m_bits)) | ((codes & 0x20) << 26)
+    return word.view(torch.float32) * (2.0 ** (127 - bias))
+
+
+# Rows per dequant chunk: bounds the float32/int32 transient working set to
+# ~chunk * K * 8 bytes regardless of tensor size (an [E, M, K] expert stack
+# is processed expert-rows at a time, not materialized whole in int64 as the
+# earlier table-gather implementation did).
+_DEQUANT_CHUNK_ROWS = 4096
+
+
 def dequant_mxfp6(
     weight_packed: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -93,10 +114,21 @@ def dequant_mxfp6(
     ``weight_scale``: uint8 ``[..., K // group_size]``.
     Returns ``float_dtype`` ``[..., K]``. Dequant runs in float32 and is
     cast once at the end, matching the PrismaQuant render/export contract.
+    Processed in bounded row chunks to keep load-time transients small on
+    multi-GB expert stacks.
     """
+    if weight_packed.dtype != torch.uint8:
+        raise ValueError(
+            f"MXFP6 weight_packed must be uint8, got {weight_packed.dtype}"
+        )
     if weight_scale.dtype != torch.uint8:
         raise ValueError(
             f"MXFP6 weight_scale must be uint8 E8M0, got {weight_scale.dtype}"
+        )
+    if variant not in FP6_VARIANTS:
+        raise ValueError(
+            f"unknown fp6 variant {variant!r}; expected one of "
+            f"{sorted(FP6_VARIANTS)}"
         )
     cols = weight_packed.shape[-1] * 4 // 3
     if cols % group_size != 0:
@@ -106,10 +138,30 @@ def dequant_mxfp6(
             f"MXFP6 scale shape {tuple(weight_scale.shape)} inconsistent with "
             f"K={cols}, group_size={group_size}"
         )
-    codes = unpack_fp6_codes(weight_packed).to(torch.long)
-    table = fp6_decode_table(variant, device=weight_packed.device)
-    vals = table[codes]
-    # exp2 of integer exponents in [-127, 128] is exact in float32.
-    scale = torch.exp2(weight_scale.to(torch.float32) - 127.0)
-    out = vals * scale.repeat_interleave(group_size, dim=-1)
-    return out.to(float_dtype)
+    lead_shape = weight_packed.shape[:-1]
+    packed_2d = weight_packed.reshape(-1, weight_packed.shape[-1])
+    scale_2d = weight_scale.reshape(-1, weight_scale.shape[-1])
+    rows = packed_2d.shape[0]
+    out = torch.empty(
+        (rows, cols), dtype=float_dtype, device=weight_packed.device
+    )
+    for start in range(0, rows, _DEQUANT_CHUNK_ROWS):
+        end = min(start + _DEQUANT_CHUNK_ROWS, rows)
+        trips = packed_2d[start:end].reshape(end - start, -1, 3).to(torch.int32)
+        b_low, b_mid, b_high = trips[..., 0], trips[..., 1], trips[..., 2]
+        codes = torch.stack(
+            (
+                b_low & 0x3F,
+                ((b_mid & 0x0F) << 2) | (b_low >> 6),
+                ((b_high & 0x03) << 4) | (b_mid >> 4),
+                b_high >> 2,
+            ),
+            dim=-1,
+        ).reshape(end - start, cols)
+        vals = _decode_fp6_int32(codes, variant)
+        # exp2 of integer exponents in [-127, 128] is exact in float32.
+        scale = torch.exp2(scale_2d[start:end].to(torch.float32) - 127.0)
+        out[start:end] = (
+            vals * scale.repeat_interleave(group_size, dim=-1)
+        ).to(float_dtype)
+    return out.reshape(*lead_shape, cols)
