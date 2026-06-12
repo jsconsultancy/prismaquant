@@ -487,17 +487,39 @@ class PerturbedActivationCache:
         return q
 
     def build_frozen_weight_cache(self) -> dict[tuple[int, str], torch.Tensor]:
+        from prismaquant.memory_management import GPUMemoryBudgetExceeded
+
         cache: OrderedDict[tuple[int, str], torch.Tensor] = OrderedDict()
-        for plan in self.plans:
-            seen_attrs: set[str] = set()
-            for param_plan in plan.params:
-                if param_plan.attr in seen_attrs:
-                    continue
-                seen_attrs.add(param_plan.attr)
-                q = self._quantized_weight_for(plan, param_plan, param_plan.spec)
-                if q is None:
-                    continue
-                cache[(id(plan.module), param_plan.attr)] = q
+        try:
+            for plan in self.plans:
+                seen_attrs: set[str] = set()
+                for param_plan in plan.params:
+                    if param_plan.attr in seen_attrs:
+                        continue
+                    seen_attrs.add(param_plan.attr)
+                    q = self._quantized_weight_for(plan, param_plan, param_plan.spec)
+                    if q is None:
+                        continue
+                    cache[(id(plan.module), param_plan.attr)] = q
+        except GPUMemoryBudgetExceeded as exc:
+            # The frozen cache is purely a replay-speed optimization
+            # (quantize once, swap per candidate).  When the teacher +
+            # frozen copies exceed the GPU budget — observed on a 121 GB
+            # unified-memory host with a 72 GB BF16 source — degrade to
+            # the uncached path (re-quantize per replay) instead of
+            # aborting an hours-deep validated-frontier run.
+            cache.clear()
+            self._frozen_weight_format_cache.clear()
+            import gc
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print(
+                "[perturbed-x] frozen weight cache does not fit the GPU "
+                f"budget ({exc}); degrading to per-replay quantization",
+                flush=True,
+            )
         self._frozen_weight_cache = cache
         return cache
 
