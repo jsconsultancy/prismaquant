@@ -22,6 +22,9 @@ exists).
 | `tier2_config_sweep.py` | `/home/jason/dq-runs/mxfp6/` | Times `fused_experts_mxfp6` across candidate block configs at the real 35B shapes (E=256,H=2048,I=512,topk=8) for decode-MTP and prefill M regimes; winners feed `_mxfp6_moe_config`. |
 | `hf_model_card_p506mix.md` | snapshot `README.md` | Model card for the p506mix HF upload (upload pending a write token — both stored tokens are read-only). |
 | Tier-3 spike (2026-06-13) | `/home/jason/dq-runs/mxfp6/` | CUTLASS @ 93774d3 cloned to `cutlass/`; example 79c built for `sm_121a` (cmake `-DCUTLASS_NVCC_ARCHS=121a`, target `79c_blackwell_geforce_mixed_mxfp8_mxfp6_bf16_gemm`); E2M3 variant `79e_mxfp8_mxfp6e2m3_spike.cu` = one-line sed of 79c, compiled with `nvcc -arch=sm_121a` (see `79e_build.log`). Both PASS on the GB10 (154-158 TFLOPS at 16384x1024x2048). See `docs/mxfp6_tier3_landscape_2026-06-12.md`. |
+| `tier3_m2_check.py` | `/home/jason/dq-runs/mxfp6/` | M2 gate: JIT-builds `tier3/tier3_ext.cu` (cache `/work/tier3-build`), pins quark-bytes == CUTLASS f6 packing + vLLM swizzle == CUTLASS SF layout (BIT-EXACT identity probe) and random grouped W6A8 (relL2 1.7e-05, incl. empty groups). |
+| `tier3_m3_check.py` | `/home/jason/dq-runs/mxfp6/` | M3 gate: `fused_experts_mxfp6_tier3` end-to-end vs torch W6A8 reference (relL2 4.5e-3..1.0e-2) + drift-vs-Tier-2 report (~4.7e-2 = activation-quant noise). Routed weight applies to the GEMM1 OUTPUT (Tier-2 semantics). |
+| `candidate-bench-mxfp6-tier3.sh` | `/home/jason/` | Tier-3 battery: serves with `PRISMAQUANT_MXFP6_TIER3=1` in `dgx-vllm-eugr-nightly-mxfp6:tier3` and captures the dispatch marker from the server log before cleanup. |
 
 Sync direction: edit here, push with the standard tar-over-ssh loop (or scp a
 single file). Anything authored ad hoc on the DGX must be copied back here in

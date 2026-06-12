@@ -84,7 +84,47 @@ per Jason (2026-06-13).
   tensor-core GEMM; dense-only (no grouped/MoE), fp16 activations, predates
   MX scales. Not a fit for packed-MoE MXFP6 on Blackwell.
 
-## Tier-3 build plan (started 2026-06-13, spike done; remaining work)
+## TIER-3 SHIPPED (2026-06-13, same session): results
+
+All five milestones landed (M1 grouped-kernel spike -> M2 torch extension
+-> M3 MoE orchestration -> M4 wiring/image -> M5 battery):
+
+- **Wiring**: `PRISMAQUANT_MXFP6_TIER3=1` (implies Tier-2 below
+  `PRISMAQUANT_MXFP6_TIER3_MIN_TOKENS`, default 2048 — measured: at 256
+  the 128-row expert padding regime cost −7.7% conc-4 TPS; at 2048 the
+  path fires only on full prefill chunks, which also keeps every
+  CUDA-graph-captured batch on the bit-exact W6A16 Tier-2 path). Image
+  `dgx-vllm-eugr-nightly-mxfp6:tier3` (two-stage; sm_121a wheel
+  `prismaquant_mxfp6_tier3`).
+- **Key structural win**: quark `Pack_fp6` bytes are BIT-IDENTICAL to
+  CUTLASS's dense 6-bit subbyte packing (M2 identity probe exact), so B
+  is shared with Tier-2 — Tier-3 residency cost is only the swizzled
+  E8M0 scales (+0.26 GiB p506mix, +0.91 GiB pure-fp6).
+- **Parity chain**: M2 identity probe bit-exact; grouped W6A8 vs torch
+  reference relL2 1.7e-05 (kernel) / 4.5e-3..1.0e-2 (full MoE path);
+  drift vs Tier-2 W6A16 ~4.7e-2 = activation-quant noise.
+- **Battery** (kv fp8, MTP k=3; dispatch marker `M=16384` confirmed in
+  serve logs):
+
+| artifact | mode | resident | tools | MTP | TPS 1/4/8 | p50 TTFT 1/4/8 ms |
+|---|---|---|---|---|---|---|
+| p506mix | Tier-2 | 25.2 GiB | 6/6 | 68.3% | 58.7/135.8/211.1 | ~109/937/276 |
+| p506mix | **Tier-3** | 25.4 GiB | 6/6 | 68.5% | 58.4/129.5/206.9 | 134/924/320 |
+| pure-fp6 6.3 | Tier-2 | 30.1 GiB | 6/6 | 69.1% | 51.0/104.9/157.5 | 184/993/391 |
+| pure-fp6 6.3 | **Tier-3** | 31.0 GiB | 6/6 | 68.0% | **50.2/105.1/162.9** | 171/962/371 |
+
+Reading: quality holds everywhere (tools 6/6; MTP within the 67.8-69.8
+run band — W6A8 prefill does not dent acceptance). On the fp6-dominated
+artifact Tier-3 nets **+3.4% conc-8 TPS** and faster prefill; on p506mix
+(22/192 fp6 layers) it is parity-to-−4.6% because eager-torch
+orchestration (permute gather, two mxfp8 quant passes over padded
+buffers, fp32 unpermute reduce) currently offsets most of the ~4x grouped
+GEMM win. Optimization runway (none of it blocked): fuse quant into the
+permute (Triton), quantize only real rows, batch the load-time SFB
+swizzle (78-layer load adds ~2 min), reuse arg/workspace buffers, and
+revisit the threshold per artifact.
+
+## Original build plan (started 2026-06-13, spike done; as executed)
 
 1. **Grouped kernel**: merge 79c's collective types (A=mx_float8 e4m3,
    B=mx_float6 e2m3) into 79d's grouped-GEMM structure → mixed blockscaled

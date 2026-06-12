@@ -254,3 +254,30 @@ kernel-level, within noise) cost −7% conc-1 TPS in CUDA-graph decode —
 heuristic keeps BN64/BK32 for all M<=256. Remaining conc-8 gap is the
 Triton bf16-dot + inline-decode cost on the fp6 share; the Tier-3 native
 path (below) is the answer, not further block tuning.
+
+## MXFP6 Tier-3: native SM121 block-scaled grouped GEMM (2026-06-13)
+
+`PRISMAQUANT_MXFP6_TIER3=1` adds a W6A8 path: prefill chunks above
+`PRISMAQUANT_MXFP6_TIER3_MIN_TOKENS` (default 2048) run the fp6 experts
+through `mma.kind::mxf8f6f4.block_scale` tensor cores via a CUTLASS
+grouped mixed GEMM (A = activations quantized on the fly to MXFP8 e4m3 +
+ue8m0; B = the SAME quark-packed fp6 bytes Tier-2 serves — quark
+`Pack_fp6` is bit-identical to CUTLASS's dense 6-bit subbyte packing,
+pinned by an exact identity probe). Decode and CUDA-graph-captured
+batches stay on the bit-exact Tier-2 W6A16 path. First AOT artifact in
+the project (sm_121a wheel, two-stage Dockerfile; authorized
+2026-06-13). Components: `vllm_patches/mxfp6/tier3/tier3_ext.cu`
+(grouped GEMM + device-side per-expert arg fill, no host sync),
+`mxfp6_tier3_moe.py` (routing/swizzle helpers CPU-pinned by the suite +
+the fused W6A8 forward), spike
+`tier3/spike_grouped_mixed_mxfp8_mxfp6_bf16.cu` (M1: Passed at 45-109
+TFLOPS across MoE shapes incl. ragged groups).
+
+Results (full table + reading in
+`docs/mxfp6_tier3_landscape_2026-06-12.md`): quality holds (tools 6/6
+both artifacts; MTP 68.5/68.0 = in band — W6A8 prefill does not dent
+acceptance); pure-fp6 conc-8 TPS **162.9 vs 157.5 Tier-2 (+3.4%)** with
+faster prefill; p506mix parity-to-−4.6% (eager orchestration overheads
+offset the ~4x GEMM win at 22/192 fp6 layers — optimization runway
+documented). Residency cost: swizzled scales only (+0.26/+0.91 GiB).
+Suite 631 passed.
