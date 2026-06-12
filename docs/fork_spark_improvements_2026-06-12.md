@@ -91,3 +91,48 @@ README's "no full-model load is ever required" claim for large models.
   the README pipeline diagram but not run by `run-pipeline.sh`.
 - Upstream-acknowledged: DSv4 expert projection names, MXFP8_E5M2 serving
   status, FP8_SOURCE scale-convention variants (handover docs).
+
+## MXFP6 Tier-1 serving bridge (added 2026-06-12, second session)
+
+PrismaQuant MXFP6 exports are now loadable by vLLM end-to-end:
+
+1. **Export path** — `MXFP6_E3M2`/`MXFP6_E2M3` native compressed-tensors
+   export: quark `Pack_fp6` byte layout (4 fp6 codes → 3 bytes), uint8 E8M0
+   group-32 scales via the shared `_mx_base_exponent_from_amax` fallback rule,
+   schemes `mxfp6-{e3m2,e2m3}-pack-quantized` (variant carried in the
+   per-group format string). RTN math is operation-identical to the registry
+   renderer, so stored bytes dequantize to exactly what render scoring
+   measured. Also FIXED the fp6 registry codebooks: exp==0 codes are
+   subnormals in the consumer decode; the old codebooks treated them as
+   normals (values like 0.15625 that the served grid cannot represent).
+2. **Pinning** — byte-exact against amd-quark 0.11.2 verbatim `Pack_fp6`
+   pack/unpack and a vLLM `mxfp6_utils.dequant_mxfp6`-style reference dequant
+   (max|diff| = 0.0); quark golden vectors checked into the suite. Note:
+   amd-quark itself is unimportable under torch 2.11
+   (`torch.ao.quantization.pt2e` removed), so vLLM's own quark-backed MXFP6
+   path could never run in the eugr image — hence the self-contained bridge.
+3. **vLLM patch** (`vllm_patches/mxfp6/`) — `CompressedTensorsW6A16Mxfp6`
+   scheme (load packed + scales, dequant once to BF16 in
+   `process_weights_after_loading`, `F.linear`), `_is_mxfp6` dispatch in
+   `compressed_tensors.py` via anchor-verified installer; derived image
+   `dgx-vllm-eugr-nightly-mxfp6:latest` (COPY-only layering).
+4. **E2E smoke (2026-06-12)** — Qwen/Qwen3.5-0.8B through the full pipeline
+   (`FORMATS=MXFP6_E3M2,BF16`, `COST_MODE=production-render-stream`,
+   `SELECTION_MODE=surrogate`, TARGET_BITS=6.5): 147 Linears exported as
+   MXFP6_E3M2. Served on :8083 in the derived image
+   (`--quantization compressed-tensors`): clean load, coherent greedy decode
+   (capital-of-France, counting/colors), throughput 124.1 / 432.4 / 897.8
+   tok/s @ concurrency 1/4/8 (BF16-class, as designed). Negative control:
+   the same artifact in the UNPATCHED eugr image fails with
+   `NotImplementedError: No compressed-tensors compatible scheme was found`.
+5. **Gate** — `exportable_to_vllm=True` for both MXFP6 variants
+   (TIER1_RESEARCH_SERVING in the gate test). PERFORMANCE HONESTY: the
+   bridge dequantizes to BF16 at load — memory residency and throughput
+   equal the BF16 model. Research serving only; not a production default
+   until a CUTLASS fp6 GEMM lands.
+
+Operational note: the first smoke attempt ran beside the live prod stack
+(22 GB available) and the probe's autoscaler over-trusted that headroom —
+the box hit memory exhaustion and needed a reboot. Rule reaffirmed: ALWAYS
+use the documented prod stop + dead-man + full-headroom procedure for
+pipeline runs, regardless of model size.

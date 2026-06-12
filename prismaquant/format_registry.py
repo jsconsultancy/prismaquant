@@ -621,7 +621,10 @@ register_format(FormatSpec(
 ))
 register_format(FormatSpec(
     name="MXFP6_E3M2",
-    exportable_to_vllm=False,
+    # Tier-1 dequant serving bridge: loads/generates via the fork-derived
+    # vLLM image (vllm_patches/mxfp6, dgx-vllm-eugr-nightly-mxfp6). BF16
+    # residency + throughput — research serving, NOT a production default.
+    exportable_to_vllm=True,
     weight_bits=6, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
     weight_element_dtype="fp6_e3m2", act_bits=6, act_dtype_name="fp6_e3m2",
     act_group_size=32, family="mx", min_capability_sm=100,
@@ -631,7 +634,8 @@ register_format(FormatSpec(
 ))
 register_format(FormatSpec(
     name="MXFP6_E2M3",
-    exportable_to_vllm=False,
+    # Tier-1 dequant serving bridge (see MXFP6_E3M2 note).
+    exportable_to_vllm=True,
     weight_bits=6, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
     weight_element_dtype="fp6_e2m3", act_bits=6, act_dtype_name="fp6_e2m3",
     act_group_size=32, family="mx", min_capability_sm=100,

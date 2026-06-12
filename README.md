@@ -154,18 +154,22 @@ Hardware support:
 |--------------|:------------------:|:----------:|:------------------:|
 | NVFP4        | ✓ (CUTLASS)        | Marlin emu | ✓                  |
 | MXFP4        | ✓ (CUTLASS)        | Marlin emu | ✓                  |
-| MXFP6        | ✓ (native)         | —          | ✗ (kernel pending) |
+| MXFP6        | ✓ (native)         | —          | ✓ Tier-1 dequant (derived image), CUTLASS GEMM pending |
 | MXFP8 / FP8  | ✓ (CUTLASS)        | ✓          | ✓                  |
 | INT4 / INT8  | all NV             | all NV     | ✗ (research-only)  |
 
 Recommended bundle for shipping today: `--formats NVFP4,MXFP8_E4M3,BF16`. The allocator is constraint-aware: it never picks a format vLLM can't serve.
 
-Note: `MXFP6_E3M2`, `MXFP6_E2M3`, `INT8_W8A16`, and `INT4_W4A16_g128` are
-registry research probes without a served-metadata reconciliation path in the
-native exporter (see `audit_findings.md` Finding 3 and `audit_questions.md`
-Q1) — vLLM may serve those *families* from other producers, but PrismaQuant
-exports of them are not validated end-to-end and the registry test marks them
-as explicit gaps.
+Note: `MXFP6_E3M2` / `MXFP6_E2M3` serve through the **Tier-1 dequant bridge**
+(`vllm_patches/mxfp6/`, derived image `dgx-vllm-eugr-nightly-mxfp6`): weights
+dequantize to BF16 once at load, so memory residency and throughput equal the
+BF16 model. RESEARCH-SERVING ONLY — validated end-to-end on 2026-06-12
+(export → vLLM load → coherent greedy decode → throughput probe) but not
+performant; do not make MXFP6 a production default until a real fp6 GEMM
+lands. `INT8_W8A16` and `INT4_W4A16_g128` remain registry research probes
+without a served-metadata reconciliation path (see `audit_findings.md`
+Finding 3 and `audit_questions.md` Q1) and the registry test marks them as
+explicit gaps.
 
 ---
 
