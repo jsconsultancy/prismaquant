@@ -83,3 +83,23 @@ def test_build_production_cache_wires_preflight(tmp_path, monkeypatch):
             "--output", str(tmp_path / "out.pkl"),
             "--formats", "NVFP4",
         ])
+
+
+def test_kl_validation_doubles_need_with_prefetch(tmp_path, monkeypatch):
+    d = _fake_model_dir(tmp_path, 8, 9 * GiB)  # 72 GiB weights
+    monkeypatch.delenv(mp.SKIP_ENV, raising=False)
+    # 110 GiB available: single residency fits, double does not.
+    monkeypatch.setattr(mp, "available_ram_bytes", lambda: 110 * GiB)
+    ok = mp.check_kl_validation_load(str(d), source_prefetch="off")
+    assert ok["fits"] is True
+    with pytest.raises(mp.MemoryPreflightError) as exc:
+        mp.check_kl_validation_load(str(d), source_prefetch="require")
+    msg = str(exc.value)
+    assert "TWICE" in msg and "--source-prefetch off" in msg
+
+
+def test_kl_validation_pass_reports_mode(tmp_path, monkeypatch):
+    d = _fake_model_dir(tmp_path, 2, GiB)
+    monkeypatch.setattr(mp, "available_ram_bytes", lambda: 100 * GiB)
+    rep = mp.check_kl_validation_load(str(d), source_prefetch="require")
+    assert rep["fits"] is True and rep["source_prefetch"] == "require"

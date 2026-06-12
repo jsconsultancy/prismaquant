@@ -769,6 +769,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             load_kwargs["device_map"] = device_str
         tokenizer = AutoTokenizer.from_pretrained(staged, **tokenizer_kwargs)
         calib_repeats = _load_calibration_repeats(tokenizer, args)
+        # Source prefetch and the teacher materialization below are BOTH
+        # resident at peak — refuse (or degrade auto->off) in seconds
+        # rather than exhaust RAM+swap mid-load (post-mortem 2026-06-12).
+        from prismaquant.memory_preflight import (
+            MemoryPreflightError,
+            check_kl_validation_load,
+        )
+
+        try:
+            check_kl_validation_load(
+                args.model, source_prefetch=args.source_prefetch,
+            )
+        except MemoryPreflightError:
+            if args.source_prefetch != "auto":
+                raise
+            print(
+                "[validate-kl] memory preflight: prefetch + teacher load "
+                "exceed available RAM; degrading --source-prefetch to off",
+                flush=True,
+            )
+            args.source_prefetch = "off"
+            check_kl_validation_load(args.model, source_prefetch="off")
         source_prefetch_stats = prefetch_safetensors_checkpoint(
             staged,
             mode=args.source_prefetch,

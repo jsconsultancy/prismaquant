@@ -61,6 +61,54 @@ def available_ram_bytes() -> int:
     return _available_ram_bytes()
 
 
+def check_kl_validation_load(model_path: str, *, source_prefetch: str) -> dict:
+    """Preflight for validate_assignments_kl's teacher load.
+
+    With source prefetch enabled the stage holds the prefetched source
+    shards AND the materialized teacher model simultaneously (observed
+    2026-06-12: a 67 GiB prefetch + full 35B materialization exhausted a
+    121 GB host — RAM to 1 GB, swap 15/15 — before the prefetch budget
+    logic ever noticed).  Required bytes therefore include the weights
+    twice when prefetch is not 'off'.
+    """
+    weights = _model_weight_bytes_on_disk(str(model_path))
+    need = int(weights * (1.0 + LOAD_OVERHEAD_FRACTION)) + LOAD_OVERHEAD_FLAT_BYTES
+    if source_prefetch != "off":
+        need += weights
+    have = available_ram_bytes()
+    report = {
+        "stage": "validate_assignments_kl",
+        "source_prefetch": source_prefetch,
+        "need_bytes": need,
+        "available_bytes": have,
+        "fits": need <= have,
+        "skipped": False,
+    }
+    if os.environ.get(SKIP_ENV, "") not in ("", "0"):
+        report["skipped"] = True
+        return report
+    if need > have:
+        raise MemoryPreflightError(
+            f"validate_assignments_kl: teacher load needs ~{need / GiB:.0f} GiB "
+            f"(weights {weights / GiB:.0f} GiB"
+            + (
+                " held TWICE: source prefetch + materialized model"
+                if source_prefetch != "off" else ""
+            )
+            + f" + overhead) but only {have / GiB:.0f} GiB is available. "
+            f"Set --source-prefetch off (env VALIDATED_SOURCE_PREFETCH=off) "
+            f"to drop to single residency, free co-resident memory, or "
+            f"bypass at your own risk with {SKIP_ENV}=1."
+        )
+    print(
+        f"[memory-preflight] validate_assignments_kl: ok "
+        f"(need ~{need / GiB:.0f} GiB <= available {have / GiB:.0f} GiB, "
+        f"source_prefetch={source_prefetch})",
+        flush=True,
+    )
+    return report
+
+
 def check_full_load(model_path: str, *, stage: str) -> dict:
     """Raise :class:`MemoryPreflightError` if a full load cannot fit.
 

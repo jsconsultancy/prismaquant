@@ -207,6 +207,14 @@ case "$COST_MODE" in
     PRODUCTION_RENDER_COST_CACHE_PATH=""
     PRODUCTION_RENDER_COST_CACHE_DIR=""
     PRODUCTION_RENDER_COST_TAIL_QNAMES=""
+    # Sources that need stream mode cannot hold prefetched source shards
+    # AND the materialized KL teacher at once (double residency: observed
+    # 67 GiB prefetch + 72 GiB teacher on a 121 GB host, 2026-06-12).
+    # Soften the prefetch default so the validate stage's memory preflight
+    # degrades it to 'off' instead of failing; explicit 'off' is respected.
+    if [[ "$VALIDATED_SOURCE_PREFETCH" == "require" ]]; then
+      VALIDATED_SOURCE_PREFETCH=auto
+    fi
     ;;
   local)
     BASE_COST_PATH="${WORK_DIR}/artifacts/cost.pkl"
