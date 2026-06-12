@@ -3101,6 +3101,43 @@ class TestMxfp6Export(unittest.TestCase):
         self.assertTrue(torch.equal(out3["weight_packed"][0], single[0]))
         self.assertTrue(torch.equal(out3["weight_scale"][0], single[1]))
 
+    def test_mxfp6_production_cache_repack_defers_to_source_recompute(self):
+        # RTN over an already-rendered MXFP6 dequant is NOT idempotent: a
+        # group whose amax mantissa lands in [1.625, 1.75) re-snaps to a
+        # DOUBLED E8M0 scale on the second pass (28/16 = 1.75 rounds up),
+        # and subnormal-region values then move (0.0625 -> 0.03125 ties to
+        # 0 under the strict-< renderer rule). Counterexample first:
+        W = torch.zeros(1, 32)
+        W[0, 0] = 27.0   # RTN -> 28; amax mantissa 27/16 in [1.625, 1.75)
+        W[0, 1] = 0.09   # RTN -> 0.0625 (subnormal decade)
+        wp1, ws1 = quantize_dequantize_mxfp6(W, "MXFP6_E3M2")
+        first = enc._mxfp6_dequantize_2d(wp1, ws1, "MXFP6_E3M2")
+        wp2, ws2 = quantize_dequantize_mxfp6(first, "MXFP6_E3M2")
+        second = enc._mxfp6_dequantize_2d(wp2, ws2, "MXFP6_E3M2")
+        self.assertFalse(
+            torch.equal(first, second),
+            "expected the constructed counterexample to break idempotency; "
+            "if this now holds, the repack-from-cache path may be re-enabled",
+        )
+        # Contract: the cached-render repack therefore must DEFER (None) so
+        # the exporter recomputes from SOURCE weights — bit-identical to
+        # what render scoring measured.
+        class _FakeCache:
+            levers = {}
+            def resolve_key(self, name, fmt):
+                return (name, fmt)
+            def get(self, name, fmt):
+                return first
+        prev = enc._PRODUCTION_WEIGHT_CACHE
+        try:
+            enc._PRODUCTION_WEIGHT_CACHE = _FakeCache()
+            self.assertIsNone(
+                enc._pack_production_cached_2d("model.x", "MXFP6_E3M2"))
+            self.assertIsNone(
+                enc._pack_production_cached_2d("model.x", "MXFP6_E2M3"))
+        finally:
+            enc._PRODUCTION_WEIGHT_CACHE = prev
+
     def test_mxfp6_scheme_dicts_parse_with_compressed_tensors(self):
         from compressed_tensors.quantization import QuantizationArgs
         seen_formats = set()

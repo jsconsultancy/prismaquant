@@ -1351,12 +1351,15 @@ def _pack_production_cached_2d(
         q, qs = quantize_dequantize_mxfp4(w_work, group_size=32)
         return {"weight_packed": q, "weight_scale": qs}
     if fmt in MXFP6_FORMATS:
-        # MXFP6 export is RTN-only, so repacking the cached dequantized
-        # weight reproduces the rendered artifact exactly (RTN is
-        # idempotent on its own grid under the shared E8M0 snap rule).
-        w_work = w.to(device=target_device, dtype=torch.float32)
-        q, qs = quantize_dequantize_mxfp6(w_work, fmt, group_size=32)
-        return {"weight_packed": q, "weight_scale": qs}
+        # MXFP6 RTN is NOT idempotent on its own output: a group whose
+        # amax mantissa lands in [1.625, 1.75) rounds to 28/16 = 1.75 on
+        # the first pass, which the E8M0 snap rule then rounds UP to a
+        # doubled scale on the second pass, moving subnormal-region values
+        # (e.g. 0.0625 -> 0.03125 ties down to 0). Repacking the cached
+        # dequantized render would silently ship different bytes than
+        # render scoring measured — defer to `_quantize_2d` on SOURCE
+        # weights, which is bit-identical to the renderer (RTN-only path).
+        return None
     if fmt == "BF16":
         return {"weight": w.to(device=target_device, dtype=torch.bfloat16)}
     return None
