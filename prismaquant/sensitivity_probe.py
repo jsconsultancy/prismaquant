@@ -1829,7 +1829,7 @@ def load_probe_model_and_tokenizer(model_path: str,
     load_device_map = device_map if device_map is not None else requested_device
 
     from_pretrained_kwargs = {
-        "torch_dtype": dtype,
+        "dtype": dtype,
         "device_map": load_device_map,
         "low_cpu_mem_usage": False,
         "trust_remote_code": True,
@@ -2091,7 +2091,7 @@ def run_multimodal_visual_probe_pass(
         pass
     try:
         model = model_cls.from_pretrained(
-            staged, torch_dtype=dtype, device_map=requested_device,
+            staged, dtype=dtype, device_map=requested_device,
             low_cpu_mem_usage=False, trust_remote_code=True,
         )
     except (torch.cuda.OutOfMemoryError, RuntimeError, MemoryError) as e:

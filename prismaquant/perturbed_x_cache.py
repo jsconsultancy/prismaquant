@@ -1175,7 +1175,7 @@ def load_text_model_under_work_root(
     staged = stage_text_only_under_work_root(model_path, work_root)
     load_device_map = device_map if device_map is not None else device
     load_kwargs = {
-        "torch_dtype": dtype,
+        "dtype": dtype,
         "device_map": load_device_map,
         "low_cpu_mem_usage": False,
         "trust_remote_code": True,

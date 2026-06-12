@@ -2592,7 +2592,7 @@ def run_probe(args: argparse.Namespace) -> dict:
         log_prefix="[kl-probe/source]",
     )
     load_kwargs = {
-        "torch_dtype": dtype,
+        "dtype": dtype,
         "trust_remote_code": True,
         "local_files_only": local_only,
     }

@@ -780,7 +780,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "local_files_only": bool(args.local_files_only or Path(staged).exists()),
         }
         load_kwargs = {
-            "torch_dtype": dtype,
+            "dtype": dtype,
             "trust_remote_code": True,
             "local_files_only": bool(args.local_files_only or Path(staged).exists()),
         }

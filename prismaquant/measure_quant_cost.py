@@ -388,7 +388,7 @@ def _load_live_model(model_path: str, device: str, dtype: torch.dtype,
     staged = _stage_text_only(model_path)
     load_device_map = device_map if device_map is not None else device
     model = AutoModelForCausalLM.from_pretrained(
-        staged, torch_dtype=dtype, device_map=load_device_map,
+        staged, dtype=dtype, device_map=load_device_map,
         low_cpu_mem_usage=False, trust_remote_code=True,
     )
     model.eval()

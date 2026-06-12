@@ -50,7 +50,11 @@ from prismaquant.calibration_data import (
 from prismaquant.gpu_guard import require_cuda_hot_path
 from prismaquant.model_profiles import DefaultProfile, detect_profile
 from prismaquant.production_recache import _load_assignment
-from prismaquant.production_weight_cache import is_visual_qname
+from prismaquant.production_weight_cache import (
+    fill_production_weight_cache,
+    is_visual_qname,
+)
+from prismaquant.sensitivity_probe import load_calibration
 
 
 def _coverage_exempt_visual(
@@ -66,10 +70,6 @@ def _coverage_exempt_visual(
     real = [m for m in missing if not is_visual_qname(m[0])]
     exempt = [m for m in missing if is_visual_qname(m[0])]
     return real, exempt
-from prismaquant.production_weight_cache import (
-    fill_production_weight_cache,
-)
-from prismaquant.sensitivity_probe import load_calibration
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -287,7 +287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.calib_seed,
             )
         load_kwargs = {
-            "torch_dtype": dtype,
+            "dtype": dtype,
             "trust_remote_code": True,
             "local_files_only": local_only,
         }

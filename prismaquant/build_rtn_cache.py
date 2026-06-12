@@ -469,7 +469,7 @@ def main():
 
         print(f"[rtn-cache] loading {staged}", flush=True)
         model = AutoModelForCausalLM.from_pretrained(
-            staged, torch_dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True,
+            staged, dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True,
         )
         from prismaquant.tokenizer_loading import load_tokenizer
 
@@ -575,7 +575,7 @@ def main():
         # Stage 2b: RTN-FP8 — reload model fresh, then same flow
         print(f"[rtn-cache] reloading fresh model for FP8 pass", flush=True)
         model = AutoModelForCausalLM.from_pretrained(
-            staged, torch_dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True,
+            staged, dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True,
         )
         print(f"[rtn-cache]   {sum(p.numel() for p in model.parameters()):,} params", flush=True)
         rtn_fp8_kl = run_pass("fp8", rtn_fp8_any_shape)
