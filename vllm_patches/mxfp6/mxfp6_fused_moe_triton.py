@@ -225,26 +225,54 @@ def fused_moe_kernel_mxfp6(
 
 
 def _mxfp6_moe_config(M: int) -> dict[str, int]:
-    """Block config, following vLLM's moe-wna16 Triton heuristics.
+    """Block config, swept on GB10 at the Qwopus3.6-35B-A3B shapes
+    (E=256, H=2048, I=512, top_k=8; tools/dgx_ops/mxfp6/
+    tier2_config_sweep.py, 2026-06-12).
 
-    M is the pre-top_k token count. Small M (decode) favors a tall K tile;
-    larger batches favor output parallelism.
+    M is the pre-top_k token count. With many experts and top_k=8 the
+    per-expert token counts stay small, so moe_align_block_size pads each
+    expert to BLOCK_SIZE_M — a 16-row M tile wastes far less padding than
+    64 for every decode-with-MTP batch (measured fastest through M=256,
+    -17% vs the old 64-row tile at M=128/256). Large prefill chunks flip
+    compute-bound and want the fat 128x64x64 tile with grouped L2 reuse
+    (-18% at M=16384).
     """
-    if M <= 20:
-        block_m = 16
-    elif M <= 40:
-        block_m = 32
-    else:
-        block_m = 64
-    if M == 1:
-        block_n, block_k = 32, 64
-    else:
-        block_n, block_k = 64, 32
+    if M <= 16:
+        return {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+    if M <= 256:
+        return {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+    if M <= 4096:
+        # Measured at M=2048; the 257..4096 span is interpolated between
+        # the two measured regimes.
+        return {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
     return {
-        "BLOCK_SIZE_M": block_m,
-        "BLOCK_SIZE_N": block_n,
-        "BLOCK_SIZE_K": block_k,
-        "GROUP_SIZE_M": 1,
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": 3,
     }
 
 
@@ -342,6 +370,7 @@ def fused_experts_mxfp6(
     apply_router_weight_on_input: bool = False,
     global_num_experts: int = -1,
     expert_map: torch.Tensor | None = None,
+    config_override: dict | None = None,
 ) -> torch.Tensor:
     """Fused MoE over packed MXFP6 experts (W6A16, inline dequant).
 
@@ -382,7 +411,13 @@ def fused_experts_mxfp6(
     top_k_num = topk_ids.size(1)
     M = num_tokens
 
-    config = _mxfp6_moe_config(M)
+    # config_override is a tuning hook (tier2_config_sweep.py); serving uses
+    # the M-keyed heuristic.
+    config = (
+        dict(config_override)
+        if config_override is not None
+        else _mxfp6_moe_config(M)
+    )
     compute_type = getattr(tl, _COMPUTE_TYPES[hidden_states.dtype])
 
     # cache1 and cache3 can share storage: cache1 is consumed by the
