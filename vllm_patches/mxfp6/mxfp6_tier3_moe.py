@@ -137,9 +137,6 @@ def fused_experts_mxfp6_tier3(
     src = hidden_states.index_select(
         0, torch.div(perm, top_k, rounding_mode="floor")
     )
-    if apply_router_weight_on_input:
-        w_sorted = topk_weights.reshape(-1).index_select(0, perm)
-        src = src * w_sorted.to(src.dtype).unsqueeze(-1)
     a1.index_copy_(0, dest_sorted, src)
 
     a1_q, sfa1 = mxfp8_e4m3_quantize(a1, is_sf_swizzled_layout=True)
@@ -157,6 +154,17 @@ def fused_experts_mxfp6_tier3(
     ext.grouped_gemm_mxfp8_mxfp6_e2m3(
         a1_q, sfa1, w13_packed, w13_sfb, offsets, d1, argbuf, ws
     )
+
+    if apply_router_weight_on_input:
+        # Match Tier-2/vLLM MUL_ROUTED_WEIGHT semantics: the routed weight
+        # multiplies the GEMM1 OUTPUT (not the pre-quantization input).
+        w_sorted = topk_weights.reshape(-1).index_select(0, perm).to(
+            torch.float32
+        )
+        rows = d1.index_select(0, dest_sorted).to(torch.float32)
+        d1.index_copy_(
+            0, dest_sorted, (rows * w_sorted.unsqueeze(-1)).to(d1.dtype)
+        )
 
     a2 = torch.empty(
         m_pad_max, inter, dtype=torch.bfloat16, device=hidden_states.device

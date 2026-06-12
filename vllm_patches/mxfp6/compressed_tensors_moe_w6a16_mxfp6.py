@@ -310,6 +310,13 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
             )
 
             if layer.activation == MoEActivation.SILU:
+                if not getattr(self, "_tier3_dispatched", False):
+                    self._tier3_dispatched = True
+                    print(
+                        "[mxfp6-patch] TIER3 grouped W6A8 path active "
+                        f"(M={x.size(0)} > {self.tier3_min_tokens})",
+                        flush=True,
+                    )
                 return fused_experts_mxfp6_tier3(
                     x,
                     layer.w13_weight_packed,
