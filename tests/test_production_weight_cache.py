@@ -1132,3 +1132,23 @@ def test_recache_assignment_loader_is_exporter_independent(monkeypatch, tmp_path
     monkeypatch.setattr("builtins.__import__", guarded_import)
 
     assert _load_assignment(path) == {"layer": "NVFP4"}
+
+
+def test_build_cache_coverage_exempts_uniform_stamped_visual_entries():
+    # a06e91f exempted visual Linears in the export consumer and KL replay,
+    # but the [4/4] build_production_cache coverage gate (surrogate mode)
+    # still hard-failed on them: under text-only calibration the allocator
+    # stamps visual Linears via --visual-format, the cache never renders
+    # them, and export packs them directly from source. The gate must
+    # split them out instead of aborting.
+    from prismaquant.build_production_cache import _coverage_exempt_visual
+
+    missing = [
+        ("model.visual.blocks.0.attn.proj", "NVFP4"),
+        ("model.layers.3.mlp.experts.gate_up_proj", "MXFP6_E2M3"),
+        ("model.visual.merger.linear_fc1", "NVFP4"),
+    ]
+    real, exempt = _coverage_exempt_visual(missing)
+    assert real == [("model.layers.3.mlp.experts.gate_up_proj", "MXFP6_E2M3")]
+    assert len(exempt) == 2
+    assert all(".visual." in f".{q}." for q, _ in exempt)

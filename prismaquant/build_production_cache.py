@@ -50,6 +50,22 @@ from prismaquant.calibration_data import (
 from prismaquant.gpu_guard import require_cuda_hot_path
 from prismaquant.model_profiles import DefaultProfile, detect_profile
 from prismaquant.production_recache import _load_assignment
+from prismaquant.production_weight_cache import is_visual_qname
+
+
+def _coverage_exempt_visual(
+    missing: Sequence[tuple[str, str]],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Split missing assignment keys into (real_misses, visual_exempt).
+
+    Uniform-stamped visual Linears (``--visual-format``) have no
+    activation-driven renders under text-only calibration and are packed
+    directly from source weights at export (a06e91f policy) — the strict
+    coverage gate must not abort on them.
+    """
+    real = [m for m in missing if not is_visual_qname(m[0])]
+    exempt = [m for m in missing if is_visual_qname(m[0])]
+    return real, exempt
 from prismaquant.production_weight_cache import (
     fill_production_weight_cache,
 )
@@ -383,6 +399,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             if render_assignment is not None:
                 _, missing = cache.assignment_keys(render_assignment)
+                missing, visual_exempt = _coverage_exempt_visual(missing)
+                if visual_exempt:
+                    print(
+                        f"[build-prod-cache] exempted {len(visual_exempt)} "
+                        f"uniform-stamped visual entries from coverage "
+                        f"(no text-only activations; export packs them "
+                        f"directly from source)",
+                        flush=True,
+                    )
                 failed = list((cache.failed or {}).keys())
                 if missing or failed:
                     samples = missing[:5] + failed[:5]
