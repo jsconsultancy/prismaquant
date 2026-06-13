@@ -21,7 +21,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_de
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_linear_triton import (  # noqa: E501
     fused_mxfp6_linear,
 )
-from prismaquant.export_native_compressed import quantize_dequantize_mxfp6_packed
+from prismaquant.export_native_compressed import quantize_dequantize_mxfp6
 
 assert torch.cuda.is_available()
 DEV = torch.device("cuda")
@@ -34,7 +34,7 @@ def check():
         torch.manual_seed(N + K)
         W = torch.randn(N, K) * 0.5
         for fmt, variant in VARIANTS:
-            wp, ws = quantize_dequantize_mxfp6_packed(W, fmt)
+            wp, ws = quantize_dequantize_mxfp6(W, fmt)
             wp, ws = wp.to(DEV), ws.to(DEV)
             codes = repack_fp6_to_codes(wp)
             wdq = dequant_mxfp6(wp, ws, variant, torch.bfloat16)  # [N,K]
@@ -52,7 +52,7 @@ def check():
     # timing at a representative dense shape
     N, K = 13824, 5120
     W = torch.randn(N, K) * 0.5
-    wp, ws = quantize_dequantize_mxfp6_packed(W, "MXFP6_E2M3")
+    wp, ws = quantize_dequantize_mxfp6(W, "MXFP6_E2M3")
     wp, ws = wp.to(DEV), ws.to(DEV)
     codes = repack_fp6_to_codes(wp)
     wdq = dequant_mxfp6(wp, ws, "fp6_e2m3", torch.bfloat16)
