@@ -51,10 +51,19 @@ __all__ = ["CompressedTensorsW6A16Mxfp6MoEMethod"]
 _TIER2_ENV = "PRISMAQUANT_MXFP6_TIER2"
 _TIER3_ENV = "PRISMAQUANT_MXFP6_TIER3"
 _TIER3_MIN_TOKENS_ENV = "PRISMAQUANT_MXFP6_TIER3_MIN_TOKENS"
+# Tier-2 serves codes8 (one byte/code, 8.25 bpp, coalesced load) by default;
+# the GB10 diagnostic (2026-06-13) measured the compact 3-byte gather at 6%
+# of DRAM bandwidth vs 104% for the contiguous codes8 load. Force the
+# compact 6.25-bpp gather only when memory-constrained.
+_TIER2_COMPACT_ENV = "PRISMAQUANT_MXFP6_TIER2_COMPACT"
 
 
 def _tier2_enabled() -> bool:
     return os.environ.get(_TIER2_ENV, "0") == "1"
+
+
+def _tier2_codes8() -> bool:
+    return os.environ.get(_TIER2_COMPACT_ENV, "0") != "1"
 
 
 def _tier3_enabled() -> bool:
@@ -76,6 +85,12 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
         # path, so enabling Tier-3 implies the Tier-2 wiring.
         self.tier3 = _tier3_enabled()
         self.tier2 = _tier2_enabled() or self.tier3
+        # Tier-2 B-operand layout: codes8 (fast coalesced load) unless the
+        # compact gather is explicitly forced. Tier-3 reads the packed
+        # quark bytes directly, so codes8 only applies to the Tier-2
+        # (Triton) path; when both are on, keep the packed bytes for Tier-3
+        # and additionally stage codes8 for the Tier-2 decode path.
+        self.codes8 = self.tier2 and _tier2_codes8()
         # Below this token count the Tier-2 Triton path wins: the grouped
         # GEMM pads every active expert to 128 rows, so with E=256/top_k=8
         # the padding swamps real work until ~64 real rows per expert
@@ -224,6 +239,29 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
                 ]).contiguous()
                 layer.register_buffer("w13_sfb_tier3", w13_sfb)
                 layer.register_buffer("w2_sfb_tier3", w2_sfb)
+
+            if self.codes8:
+                # codes8 = one uint8 per fp6 code (coalesced kernel load,
+                # 16x faster than the 3-byte gather on the GB10). When Tier-3
+                # is also on, the packed bytes stay for the CUTLASS prefill
+                # path and codes8 is staged alongside for Tier-2 decode; in
+                # Tier-2-only mode the codes replace the packed bytes.
+                from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_dequant import (  # noqa: E501
+                    repack_fp6_to_codes,
+                )
+
+                w13_codes = repack_fp6_to_codes(layer.w13_weight_packed.data)
+                w2_codes = repack_fp6_to_codes(layer.w2_weight_packed.data)
+                if self.tier3:
+                    layer.register_buffer("w13_codes8", w13_codes)
+                    layer.register_buffer("w2_codes8", w2_codes)
+                else:
+                    layer.w13_weight_packed = torch.nn.Parameter(
+                        w13_codes, requires_grad=False
+                    )
+                    layer.w2_weight_packed = torch.nn.Parameter(
+                        w2_codes, requires_grad=False
+                    )
             return
 
         w13 = dequant_mxfp6(
@@ -342,10 +380,16 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
             fused_experts_mxfp6,
         )
 
+        # In Tier-3 mode the codes8 decode buffers live beside the packed
+        # bytes; in Tier-2-only codes8 mode the codes already replaced
+        # w{13,2}_weight_packed. fused_experts_mxfp6 auto-detects the layout.
+        w13_b = getattr(layer, "w13_codes8", layer.w13_weight_packed)
+        w2_b = getattr(layer, "w2_codes8", layer.w2_weight_packed)
+
         return fused_experts_mxfp6(
             x,
-            layer.w13_weight_packed,
-            layer.w2_weight_packed,
+            w13_b,
+            w2_b,
             layer.w13_weight_scale,
             layer.w2_weight_scale,
             topk_weights=topk_weights,

@@ -120,6 +120,41 @@ def test_bytegather_dequant_matches_reference_3d_experts():
         assert torch.equal(gathered, reference), fmt
 
 
+def test_repack_to_codes_preserves_fp6_codes():
+    # codes8 fast-load: one uint8 per code (low 6 bits = the fp6 code). Pin
+    # it bit-exactly to unpack_fp6_codes (the value contract the kernel
+    # decodes) on exporter bytes and on the adversarial full-code sweep.
+    mod = _load_patch_module()
+    torch.manual_seed(34)
+    W = torch.randn(8, 192) * 2.0
+    for fmt in _VARIANT:
+        wp, _ = quantize_dequantize_mxfp6(W, fmt)
+        codes = mod.repack_fp6_to_codes(wp)
+        assert codes.dtype == torch.uint8
+        assert tuple(codes.shape) == (8, 192)  # K, not K*3/4
+        assert int(codes.max()) < 64
+        assert torch.equal(codes.to(torch.int32), mod.unpack_fp6_codes(wp))
+
+    k = torch.arange(256)
+    sweep = ((k + torch.div(k, 4, rounding_mode="floor")) % 64).unsqueeze(0)
+    wp = _pack_codes(sweep)
+    assert torch.equal(
+        mod.repack_fp6_to_codes(wp).to(torch.int32), sweep.to(torch.int32)
+    )
+
+
+def test_moe_method_source_pins_codes8_default_and_knob():
+    src = (_PATCH_FILE.parent / "compressed_tensors_moe_w6a16_mxfp6.py").read_text(
+        encoding="utf-8"
+    )
+    # codes8 is the default Tier-2 layout; the compact gather is opt-in.
+    assert '_TIER2_COMPACT_ENV = "PRISMAQUANT_MXFP6_TIER2_COMPACT"' in src
+    assert 'os.environ.get(_TIER2_COMPACT_ENV, "0") != "1"' in src
+    assert "repack_fp6_to_codes" in src
+    # Tier-3 coexistence: packed kept, codes staged beside it.
+    assert "w13_codes8" in src and "w2_codes8" in src
+
+
 def test_bytegather_covers_full_code_and_scale_space():
     # Adversarial coverage beyond exporter-realistic bytes: every fp6 code
     # at every sub-position within the 3-byte triple (codes[k] = (k + k//4)

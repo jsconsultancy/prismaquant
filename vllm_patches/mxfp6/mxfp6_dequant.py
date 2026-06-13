@@ -80,6 +80,20 @@ def unpack_fp6_codes(packed: torch.Tensor) -> torch.Tensor:
     return codes.reshape(*packed.shape[:-1], packed.shape[-1] // 3 * 4)
 
 
+def repack_fp6_to_codes(packed: torch.Tensor) -> torch.Tensor:
+    """quark ``Pack_fp6`` 3-byte triples -> one uint8 per 6-bit code.
+
+    The Tier-2 "codes8" fast-load path trades the exact 6.25-bpp packing for
+    one byte per code (8.25 bpp resident incl. scales): the kernel then reads
+    the B operand with a single coalesced ``uint8`` load per code — like
+    vLLM's int8-w8a16 MoE kernel — instead of the redundant two-byte gather
+    the 3-byte format forces. The fp6 *value* is unchanged (low 6 bits hold
+    the same code); only the in-GPU-memory container widens. On-disk
+    artifacts and the Tier-1/Tier-3 packed path are untouched.
+    """
+    return unpack_fp6_codes(packed).to(torch.uint8)
+
+
 def _decode_fp6_int32(codes: torch.Tensor, variant: str) -> torch.Tensor:
     """Bit-shift decode of int32 fp6 codes to float32 (quark semantics).
 

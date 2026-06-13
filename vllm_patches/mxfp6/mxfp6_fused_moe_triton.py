@@ -100,6 +100,11 @@ def fused_moe_kernel_mxfp6(
     # fp6 element variant (e3m2: MANT_BITS=2/EXP_BIAS=3; e2m3: 3/1)
     MANT_BITS: tl.constexpr,
     EXP_BIAS: tl.constexpr,
+    # B-operand layout: CODES8 => one uint8 code per element [E, N, K]
+    # (coalesced load); else quark Pack_fp6 3-byte/4-code [E, N, K*3/4]
+    # (compact, but a scattered two-byte gather — 16x slower load, GB10
+    # 2026-06-13).
+    CODES8: tl.constexpr,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -174,17 +179,23 @@ def fused_moe_kernel_mxfp6(
         + (pid_k * BLOCK_SIZE_K + offs_k[None, :]) * stride_ak
     )
 
-    # quark Pack_fp6 byte gather: only codes with k % 4 in {1, 2} straddle
-    # a byte boundary; byte_hi is clamped inside the 3-byte triple, so the
-    # duplicate byte is harmless (its bits are shifted/masked away) and the
-    # last byte of the tensor is never over-read.
-    byte_lo = (offs_k * 3) // 4
-    byte_hi = tl.minimum(byte_lo + 1, (offs_k // 4) * 3 + 2)
-    code_shift = (offs_k * 6) % 8
-
     b_base = b_ptr + off_experts * stride_be + offs_bn[None, :] * stride_bn
-    b_lo_ptrs = b_base + (pid_k * (BLOCK_SIZE_K * 3 // 4) + byte_lo[:, None]) * stride_bk
-    b_hi_ptrs = b_base + (pid_k * (BLOCK_SIZE_K * 3 // 4) + byte_hi[:, None]) * stride_bk
+    if CODES8:
+        # One uint8 per code, contiguous along K: coalesced load.
+        b_code_ptrs = b_base + (pid_k * BLOCK_SIZE_K + offs_k[:, None]) * stride_bk
+        b_lo_ptrs = b_code_ptrs  # unused; keep names defined for the trace
+        b_hi_ptrs = b_code_ptrs
+    else:
+        # quark Pack_fp6 byte gather: only codes with k % 4 in {1, 2}
+        # straddle a byte boundary; byte_hi is clamped inside the 3-byte
+        # triple, so the duplicate byte is harmless (its bits are
+        # shifted/masked away) and the last byte is never over-read.
+        byte_lo = (offs_k * 3) // 4
+        byte_hi = tl.minimum(byte_lo + 1, (offs_k // 4) * 3 + 2)
+        code_shift = (offs_k * 6) % 8
+        b_lo_ptrs = b_base + (pid_k * (BLOCK_SIZE_K * 3 // 4) + byte_lo[:, None]) * stride_bk
+        b_hi_ptrs = b_base + (pid_k * (BLOCK_SIZE_K * 3 // 4) + byte_hi[:, None]) * stride_bk
+        b_code_ptrs = b_lo_ptrs
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     k_block = pid_k
@@ -199,11 +210,17 @@ def fused_moe_kernel_mxfp6(
             mask=token_mask[:, None] & (offs_k[None, :] < k_remaining),
             other=0.0,
         )
-        b_lo = tl.load(b_lo_ptrs, mask=k_mask[:, None], other=0)
-        b_hi = tl.load(b_hi_ptrs, mask=k_mask[:, None], other=0)
-        code = (
-            (b_lo.to(tl.int32) | (b_hi.to(tl.int32) << 8)) >> code_shift[:, None]
-        ) & 0x3F
+        if CODES8:
+            code = tl.load(
+                b_code_ptrs, mask=k_mask[:, None], other=0
+            ).to(tl.int32) & 0x3F
+        else:
+            b_lo = tl.load(b_lo_ptrs, mask=k_mask[:, None], other=0)
+            b_hi = tl.load(b_hi_ptrs, mask=k_mask[:, None], other=0)
+            code = (
+                (b_lo.to(tl.int32) | (b_hi.to(tl.int32) << 8))
+                >> code_shift[:, None]
+            ) & 0x3F
 
         b_scale_ptrs = (
             b_scale_ptr
@@ -228,8 +245,11 @@ def fused_moe_kernel_mxfp6(
 
         k_block += SPLIT_K
         a_ptrs += SPLIT_K * BLOCK_SIZE_K * stride_ak
-        b_lo_ptrs += SPLIT_K * (BLOCK_SIZE_K * 3 // 4) * stride_bk
-        b_hi_ptrs += SPLIT_K * (BLOCK_SIZE_K * 3 // 4) * stride_bk
+        if CODES8:
+            b_code_ptrs += SPLIT_K * BLOCK_SIZE_K * stride_bk
+        else:
+            b_lo_ptrs += SPLIT_K * (BLOCK_SIZE_K * 3 // 4) * stride_bk
+            b_hi_ptrs += SPLIT_K * (BLOCK_SIZE_K * 3 // 4) * stride_bk
 
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
@@ -303,14 +323,17 @@ def invoke_fused_moe_mxfp6_kernel(
     config: dict[str, int],
     compute_type,
     variant: str,
+    codes8: bool = False,
 ) -> None:
     e_bits, m_bits = FP6_VARIANTS[variant]
     bias = (1 << (e_bits - 1)) - 1
     K = A.size(1)
     N = B_packed.size(1)
-    if B_packed.size(2) * 4 != K * 3:
+    expected_bk = K if codes8 else K * 3 // 4
+    if B_packed.size(2) != expected_bk:
         raise ValueError(
-            f"packed fp6 byte rows {B_packed.size(2)} inconsistent with K={K}"
+            f"fp6 B last dim {B_packed.size(2)} inconsistent with K={K} "
+            f"(codes8={codes8}, expected {expected_bk})"
         )
     if B_scale.size(2) != K // OCP_MX_BLOCK_SIZE:
         raise ValueError(
@@ -371,6 +394,7 @@ def invoke_fused_moe_mxfp6_kernel(
         group_size=OCP_MX_BLOCK_SIZE,
         MANT_BITS=m_bits,
         EXP_BIAS=bias,
+        CODES8=codes8,
         SPLIT_K=split_k,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         top_k=top_k,
@@ -429,10 +453,14 @@ def fused_experts_mxfp6(
     if hidden_states.dtype not in _COMPUTE_TYPES:
         raise ValueError(f"unsupported activation dtype {hidden_states.dtype}")
     assert hidden_states.is_contiguous(), "hidden_states must be contiguous"
-    assert hidden_states.size(1) == w13_packed.size(2) * 4 // 3, (
-        f"hidden size mismatch: {hidden_states.size(1)} vs packed "
-        f"{w13_packed.size(2)} bytes"
-    )
+    # B layout auto-detected: codes8 [E, N, K] (one byte/code, fast coalesced
+    # load) vs quark-packed [E, N, K*3/4] (compact). w13/w2 share a layout.
+    K = hidden_states.size(1)
+    codes8 = w13_packed.size(2) == K
+    if not codes8:
+        assert w13_packed.size(2) == K * 3 // 4, (
+            f"hidden size mismatch: {K} vs packed {w13_packed.size(2)} bytes"
+        )
     assert topk_weights.size() == topk_ids.size(), "topk shape mismatch"
 
     num_tokens, K = hidden_states.size()
@@ -494,6 +522,7 @@ def fused_experts_mxfp6(
         config=config_g1,
         compute_type=compute_type,
         variant=variant,
+        codes8=codes8,
     )
 
     apply_moe_activation(
@@ -517,6 +546,7 @@ def fused_experts_mxfp6(
         config=config_g2,
         compute_type=compute_type,
         variant=variant,
+        codes8=codes8,
     )
 
     ops.moe_sum(intermediate_cache3, out_hidden_states)

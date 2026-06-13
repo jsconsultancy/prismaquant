@@ -144,6 +144,79 @@ def part2_fused_experts_vs_tier1_reference():
                           f"on_input={int(on_input)}: relL2={rel:.2e} OK")
 
 
+def part3_codes8_matches_packed():
+    # codes8 (one byte/code) must produce BIT-IDENTICAL output to the packed
+    # gather path: same codes, same decode, same accumulation order — only
+    # the B-operand memory layout differs.
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_dequant import (  # noqa: E501
+        repack_fp6_to_codes,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+        fused_experts_mxfp6,
+    )
+    E, H, I = 8, 256, 96
+    torch.manual_seed(303)
+    W13 = torch.randn(E, 2 * I, H) * 0.6
+    W2 = torch.randn(E, H, I) * 0.6
+    for fmt, variant in VARIANTS:
+        wp13, ws13 = quantize_dequantize_mxfp6_packed(W13, fmt)
+        wp2, ws2 = quantize_dequantize_mxfp6_packed(W2, fmt)
+        wp13, ws13, wp2, ws2 = (t.to(DEV) for t in (wp13, ws13, wp2, ws2))
+        c13 = repack_fp6_to_codes(wp13)
+        c2 = repack_fp6_to_codes(wp2)
+        for M in (1, 8, 64, 512):
+            for top_k in (1, 4):
+                torch.manual_seed(M * 7 + top_k)
+                x = (torch.randn(M, H) * 0.5).to(torch.bfloat16).to(DEV)
+                logits = torch.randn(M, E, device=DEV)
+                tw, ti = torch.topk(logits, top_k, dim=1)
+                tw = torch.softmax(tw, dim=1).float()
+                ti = ti.to(torch.int32)
+                packed_out = fused_experts_mxfp6(
+                    x, wp13, wp2, ws13, ws2, tw, ti, variant=variant)
+                codes_out = fused_experts_mxfp6(
+                    x, c13, c2, ws13, ws2, tw, ti, variant=variant)
+                if not torch.equal(packed_out, codes_out):
+                    rel = (packed_out.float() - codes_out.float()).norm() / \
+                        packed_out.float().norm().clamp_min(1e-6)
+                    raise AssertionError(
+                        f"codes8 != packed {fmt} M={M} top_k={top_k}: "
+                        f"relL2={rel:.2e}")
+        print(f"[part3] {fmt}: codes8 BIT-IDENTICAL to packed across M/top_k")
+
+        # Kernel-level speedup (real 35B w13/w2 shapes via the H/I above is
+        # small; use a representative larger expert to show the load win).
+        Eb, Hb, Ib = 8, 2048, 512
+        torch.manual_seed(99)
+        wp13b, ws13b = quantize_dequantize_mxfp6_packed(
+            torch.randn(Eb, 2 * Ib, Hb) * 0.5, fmt)
+        wp2b, ws2b = quantize_dequantize_mxfp6_packed(
+            torch.randn(Eb, Hb, Ib) * 0.5, fmt)
+        wp13b, ws13b, wp2b, ws2b = (t.to(DEV) for t in (wp13b, ws13b, wp2b, ws2b))
+        c13b, c2b = repack_fp6_to_codes(wp13b), repack_fp6_to_codes(wp2b)
+        for M in (1, 8, 64):
+            x = (torch.randn(M, Hb) * 0.5).to(torch.bfloat16).to(DEV)
+            tw, ti = torch.topk(torch.randn(M, Eb, device=DEV), 8, dim=1)
+            tw, ti = torch.softmax(tw, 1).float(), ti.to(torch.int32)
+
+            def timed(w13, w2):
+                for _ in range(5):
+                    fused_experts_mxfp6(x, w13, w2, ws13b, ws2b, tw, ti, variant=variant)
+                torch.cuda.synchronize()
+                s = torch.cuda.Event(enable_timing=True)
+                e = torch.cuda.Event(enable_timing=True)
+                s.record()
+                for _ in range(30):
+                    fused_experts_mxfp6(x, w13, w2, ws13b, ws2b, tw, ti, variant=variant)
+                e.record(); torch.cuda.synchronize()
+                return s.elapsed_time(e) / 30
+            tp = timed(wp13b, wp2b)
+            tc = timed(c13b, c2b)
+            print(f"[part3]   {fmt} M={M:>3}: packed {tp*1e3:7.1f}us  "
+                  f"codes8 {tc*1e3:7.1f}us  speedup {tp/tc:.2f}x")
+
+
 part1_bitexact_kernel_dequant()
 part2_fused_experts_vs_tier1_reference()
+part3_codes8_matches_packed()
 print("TIER2_GPU_CHECK_OK")
