@@ -31,6 +31,7 @@ COPY_SPECS = (
     ("mxfp6_dequant.py", "schemes"),
     ("compressed_tensors_w6a16_mxfp6.py", "schemes"),
     ("mxfp6_fused_moe_triton.py", "schemes"),
+    ("mxfp6_linear_triton.py", "schemes"),
     ("mxfp6_tier3_moe.py", "schemes"),
     ("compressed_tensors_moe_w6a16_mxfp6.py", "moe"),
 )

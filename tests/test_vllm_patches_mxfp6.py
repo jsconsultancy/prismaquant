@@ -143,6 +143,33 @@ def test_repack_to_codes_preserves_fp6_codes():
     )
 
 
+def test_dense_scheme_source_pins_tier2_path():
+    # Dense Linear Tier-2 (for dense models e.g. Qwen3.6-27B): env-gated,
+    # codes8 default, Triton GEMM, Tier-1 dequant fallback intact.
+    src = (_PATCH_FILE.parent / "compressed_tensors_w6a16_mxfp6.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'os.environ.get("PRISMAQUANT_MXFP6_TIER2", "0") == "1"' in src
+    assert "mxfp6_linear_triton" in src
+    assert "fused_mxfp6_linear" in src
+    assert "repack_fp6_to_codes" in src
+    # Tier-1 fallback preserved
+    assert "dequant_mxfp6(" in src
+    assert "F.linear(x, layer.weight, bias)" in src
+
+
+def test_dense_linear_kernel_module_is_self_contained():
+    # mxfp6_linear_triton imports only the shared dequant constants + triton;
+    # no MoE coupling (dense models have no FusedMoE).
+    src = (_PATCH_FILE.parent / "mxfp6_linear_triton.py").read_text(
+        encoding="utf-8"
+    )
+    assert "fused_moe" not in src
+    assert "def fused_mxfp6_linear" in src
+    assert "CODES8" in src
+    compile(src, "mxfp6_linear_triton.py", "exec")
+
+
 def test_moe_method_source_pins_codes8_default_and_knob():
     src = (_PATCH_FILE.parent / "compressed_tensors_moe_w6a16_mxfp6.py").read_text(
         encoding="utf-8"
@@ -214,6 +241,7 @@ def test_installer_copy_specs_pin_tier2_overlay_files():
         "mxfp6_dequant.py",
         "compressed_tensors_w6a16_mxfp6.py",
         "mxfp6_fused_moe_triton.py",
+        "mxfp6_linear_triton.py",
         "mxfp6_tier3_moe.py",
         "compressed_tensors_moe_w6a16_mxfp6.py",
     }

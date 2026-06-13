@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # [mxfp6-patch] PrismaQuant spark-improvements MXFP6 Tier-1 bridge.
-"""compressed-tensors W6A16 MXFP6 scheme (Tier-1 dequant bridge).
+"""compressed-tensors W6A16 MXFP6 dense Linear scheme (Tier-1 / Tier-2).
 
 Loads PrismaQuant ``mxfp6-e3m2-pack-quantized`` / ``mxfp6-e2m3-pack-quantized``
 checkpoints: quark ``Pack_fp6`` packed bytes (``weight_packed``, uint8,
 4 fp6 codes per 3 bytes along the input dim) plus uint8 E8M0 group scales
-(``weight_scale``, group_size 32). Weights are dequantized ONCE to the model
-compute dtype in ``process_weights_after_loading``; GEMM runs in BF16.
+(``weight_scale``, group_size 32).
 
-RESEARCH-SERVING ONLY: memory residency and throughput equal the BF16 model.
-This bridge exists to validate MXFP6 quality through the real serving stack;
-a CUTLASS fp6 GEMM is pending upstream. Do not make it a production default.
+- **Tier-1 (default)**: dequantize to the compute dtype once at load; BF16
+  residency + BF16 GEMM.
+- **Tier-2 (``PRISMAQUANT_MXFP6_TIER2=1``)**: keep the fp6 weights resident
+  (codes8, one byte/code, coalesced load) and dequantize inline in a Triton
+  GEMM (``mxfp6_linear_triton``). This is the dense-model analogue of the
+  FusedMoE Tier-2 path, so dense models (e.g. Qwen3.6-27B) get the same
+  packed-residency + inline-dequant serving as MoE models. Bit-identical
+  weight math to Tier-1.
 """
+import os
 from collections.abc import Callable
 from fractions import Fraction
 
@@ -46,6 +51,12 @@ class CompressedTensorsW6A16Mxfp6(CompressedTensorsScheme):
         self.variant = variant
         # quark convention: 8 codes span 6 bytes (== 4 codes per 3 bytes).
         self.packed_factor = Fraction(8, 6)
+        self.tier2 = os.environ.get("PRISMAQUANT_MXFP6_TIER2", "0") == "1"
+        # codes8 is the fast Tier-2 load layout unless the compact gather is
+        # forced (shared knob with the MoE path).
+        self.codes8 = self.tier2 and (
+            os.environ.get("PRISMAQUANT_MXFP6_TIER2_COMPACT", "0") != "1"
+        )
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -99,6 +110,25 @@ class CompressedTensorsW6A16Mxfp6(CompressedTensorsScheme):
         layer.register_parameter("weight_scale", weight_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.tier2:
+            # Keep fp6 weights resident; the Triton GEMM dequants inline.
+            if self.codes8:
+                from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_dequant import (  # noqa: E501
+                    repack_fp6_to_codes,
+                )
+
+                codes = repack_fp6_to_codes(layer.weight_packed.data)
+                layer.weight_packed = torch.nn.Parameter(
+                    codes, requires_grad=False
+                )
+            # weight_packed (codes8 or compact) + weight_scale stay resident;
+            # the kernel reads them directly. Pin contiguity for the load.
+            if layer.weight_packed.stride(-1) != 1:
+                layer.weight_packed = torch.nn.Parameter(
+                    layer.weight_packed.data.contiguous(), requires_grad=False
+                )
+            return
+
         weight = dequant_mxfp6(
             layer.weight_packed.data,
             layer.weight_scale.data,
@@ -115,4 +145,16 @@ class CompressedTensorsW6A16Mxfp6(CompressedTensorsScheme):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.tier2:
+            from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_linear_triton import (  # noqa: E501
+                fused_mxfp6_linear,
+            )
+
+            return fused_mxfp6_linear(
+                x,
+                layer.weight_packed,
+                layer.weight_scale,
+                self.variant,
+                bias=bias,
+            )
         return F.linear(x, layer.weight, bias)

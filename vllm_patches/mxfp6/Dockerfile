@@ -20,7 +20,7 @@ COPY --from=tier3-builder /opt/tier3/dist/*.whl /opt/mxfp6-patch/
 RUN pip install --no-deps /opt/mxfp6-patch/*.whl
 
 COPY mxfp6_dequant.py compressed_tensors_w6a16_mxfp6.py \
-     mxfp6_fused_moe_triton.py mxfp6_tier3_moe.py \
+     mxfp6_fused_moe_triton.py mxfp6_linear_triton.py mxfp6_tier3_moe.py \
      compressed_tensors_moe_w6a16_mxfp6.py install.py /opt/mxfp6-patch/
 
 RUN python3 /opt/mxfp6-patch/install.py --verify-import
