@@ -281,3 +281,36 @@ faster prefill; p506mix parity-to-−4.6% (eager orchestration overheads
 offset the ~4x GEMM win at 22/192 fp6 layers — optimization runway
 documented). Residency cost: swizzled scales only (+0.26/+0.91 GiB).
 Suite 631 passed.
+
+## MXFP6 kernel squeeze + dense generalization (2026-06-13)
+
+Measurement-driven optimization pass (GB10 diagnostics drove every choice):
+
+1. **codes8 load layout (the win that mattered)** — a load-path roofline
+   found the compact 3-byte/4-code gather runs at **6% of DRAM bandwidth**
+   vs **104%** for a contiguous load; the decode ALU adds only 5%. So the
+   B-load, not the decode, was the Tier-2 ceiling. Fix: repack at load to
+   one uint8 per code (codes8, 8.25 bpp), giving a single coalesced kernel
+   load — bit-identical W6A16, 1.4–1.84× faster MoE kernel / 1.7× dense.
+   Default Tier-2 layout (`PRISMAQUANT_MXFP6_TIER2_COMPACT=1` forces the
+   compact gather). codes8 and Tier-3 are non-overlapping modes.
+2. **split-K + block sweep** — autotune recovered up to 2.77× single-stream
+   on the long-K GEMM (idle-SM fill); folded into the M-keyed config.
+3. **Dense Linear path (generality)** — `mxfp6_linear_triton.py` brings
+   Tier-2 codes8 to DENSE models (Qwen3.6-27B etc.), whose fp6 lands in
+   plain Linears, not experts. Validated bit-exact vs Tier-1 at
+   Qwen-27B-class shapes; **1.5× faster than BF16 `F.linear` at decode, 2×
+   less memory**. Dense Tier-3 (wrap CUTLASS 79c single GEMM) is the
+   documented next step for the compute-bound regime. Full tier×layer
+   matrix in `docs/mxfp6_serving_matrix.md`.
+4. **Honest end-to-end** — despite 1.4–1.84× faster kernels, serving decode
+   TPS moved only +5% (p506mix conc-1) / flat (pure-fp6): at 256 experts ×
+   top-k 8 the fp6 GEMM is a small slice of decode, which is bound by
+   attention/KV + per-layer launch overhead + the eager (unfused) MoE
+   orchestration. The remaining gap vs native fp8 is orchestration fusion,
+   not GEMM bandwidth — logged, not chased blindly.
+
+Production: p506mix moved to **Tier-2 codes8** (best conc-16 = 314 tok/s,
+beats Tier-3 56/79/134/194/293 and packed 58/87/133/204/309; tools 6/6,
+MTP 67.6%). Suite 635. Full report + chart:
+`docs/p506mix_conc16_bench_report_2026-06-13.md`.

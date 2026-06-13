@@ -1,25 +1,28 @@
 #!/bin/bash
-# launch-prod-p506mix.sh — PRODUCTION cutover (2026-06-13, per Jason):
-# vllm-server now serves the p506mix artifact (NVFP4 x168 + MXFP6_E2M3 x22 +
-# BF16 x2, 4.981 bpp) from the tier3 image with the full MXFP6 kernel stack
-# (PRISMAQUANT_MXFP6_TIER3=1: native W6A8 grouped GEMM on prefill chunks
-# > 2048 tokens, bit-exact Tier-2 Triton W6A16 for decode/CUDA-graphs).
+# launch-prod-p506mix.sh — PRODUCTION (updated 2026-06-13, per Jason):
+# vllm-server serves the p506mix artifact (NVFP4 x168 + MXFP6_E2M3 x22 +
+# BF16 x2, 4.981 bpp) with the MXFP6 Tier-2 codes8 path
+# (PRISMAQUANT_MXFP6_TIER2=1: fp6 experts resident as one byte/code,
+# coalesced Triton load + inline dequant; bit-identical W6A16). The conc-16
+# battery showed codes8 BEATS Tier-3 at every concurrency for this
+# decode-heavy serving profile (61/83/141/207/314 vs 56/79/134/194/293
+# tok/s @ conc 1/2/4/8/16) AND is simpler (no AOT extension). Tier-3
+# (native W6A8 grouped GEMM) remains available via PRISMAQUANT_MXFP6_TIER3=1
+# for prefill-heavy/batch workloads.
 #
 # Flags mirror the previous production container (port 8082, max-num-seqs
-# 128, max-model-len 262144, kv fp8, flashinfer, MTP k=3) with three
-# deliberate changes: the new model/image/env, --restart unless-stopped
-# (old prod was "no"; scripts used `docker start vllm-server`), and the old
-# served-model-name kept as an ALIAS so litellm/open-webui routing keeps
-# working alongside the new canonical name.
+# 128, max-model-len 262144, kv fp8, flashinfer, MTP k=3); --restart
+# unless-stopped; old served-model-name kept as an ALIAS so litellm/
+# open-webui routing keeps working alongside the new canonical name.
 set -u
 DIR="models--Jackrong--Qwopus3.6-35B-A3B-v1-PrismaQuant-5.06bit-MXFP6mix-vllm"
 SNAP=$(ls -d /home/jason/.cache/huggingface/hub/${DIR}/snapshots/*/ | head -1)
 CSNAP="/root/.cache/huggingface/${DIR}/snapshots/$(basename $SNAP)"
-IMG="dgx-vllm-eugr-nightly-mxfp6:tier3"
+IMG="dgx-vllm-eugr-nightly-mxfp6:latest"
 
 docker rm -f vllm-server >/dev/null 2>&1
 docker run -d --gpus all --network host --ipc=host --name vllm-server --restart unless-stopped \
-  -e PRISMAQUANT_MXFP6_TIER3=1 \
+  -e PRISMAQUANT_MXFP6_TIER2=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 \
   -e VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=1 \
