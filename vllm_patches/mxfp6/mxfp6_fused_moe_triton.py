@@ -105,6 +105,7 @@ def fused_moe_kernel_mxfp6(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
+    SPLIT_K: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
     top_k: tl.constexpr,
     compute_type: tl.constexpr,
@@ -115,12 +116,22 @@ def fused_moe_kernel_mxfp6(
     [E, N, K*3/4] uint8. b_scale: uint8 E8M0 [E, N, K/group_size].
     C: output (M_padded, top_k, N). Token/expert bookkeeping is identical
     to vLLM's ``fused_moe_kernel_gptq_awq``.
+
+    SPLIT_K > 1 partitions the K reduction across grid axis 1 (each program
+    takes a strided slice of K) and atomic-adds its fp32 partial into C —
+    the GB10 autotune (2026-06-13) showed this recovers 2.77x at M=1 / 1.5x
+    at M=4 on the long-K w13 GEMM, where the single-K-slice grid left SMs
+    idle. SPLIT_K>1 requires an fp32 C and is incompatible with
+    MUL_ROUTED_WEIGHT (the routed weight must scale the FULL reduction, not
+    a partial); the caller enforces both.
     """
     # The packed-byte pointer advance per K iteration must be integral and
     # the intra-block byte-offset pattern stationary.
     tl.static_assert(BLOCK_SIZE_K % 4 == 0)
+    tl.static_assert(not (MUL_ROUTED_WEIGHT and (SPLIT_K > 1)))
 
     pid = tl.program_id(axis=0)
+    pid_k = tl.program_id(axis=1)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
@@ -139,25 +150,28 @@ def fused_moe_kernel_mxfp6(
 
     off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
     if off_experts == -1:
-        # Expert not on this rank: write back zeros.
-        _write_zeros_to_output(
-            c_ptr,
-            stride_cm,
-            stride_cn,
-            pid_n,
-            N,
-            offs_token,
-            token_mask,
-            BLOCK_SIZE_M,
-            BLOCK_SIZE_N,
-            compute_type,
-        )
+        # Expert not on this rank: write back zeros (only the first K-split
+        # writes, so SPLIT_K partials do not double-zero).
+        if pid_k == 0:
+            _write_zeros_to_output(
+                c_ptr,
+                stride_cm,
+                stride_cn,
+                pid_n,
+                N,
+                offs_token,
+                token_mask,
+                BLOCK_SIZE_M,
+                BLOCK_SIZE_N,
+                compute_type,
+            )
         return
 
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     a_ptrs = a_ptr + (
-        offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
+        offs_token[:, None] // top_k * stride_am
+        + (pid_k * BLOCK_SIZE_K + offs_k[None, :]) * stride_ak
     )
 
     # quark Pack_fp6 byte gather: only codes with k % 4 in {1, 2} straddle
@@ -169,12 +183,15 @@ def fused_moe_kernel_mxfp6(
     code_shift = (offs_k * 6) % 8
 
     b_base = b_ptr + off_experts * stride_be + offs_bn[None, :] * stride_bn
-    b_lo_ptrs = b_base + byte_lo[:, None] * stride_bk
-    b_hi_ptrs = b_base + byte_hi[:, None] * stride_bk
+    b_lo_ptrs = b_base + (pid_k * (BLOCK_SIZE_K * 3 // 4) + byte_lo[:, None]) * stride_bk
+    b_hi_ptrs = b_base + (pid_k * (BLOCK_SIZE_K * 3 // 4) + byte_hi[:, None]) * stride_bk
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        k_remaining = K - k * BLOCK_SIZE_K
+    k_block = pid_k
+    n_k_blocks = tl.cdiv(K, BLOCK_SIZE_K)
+    for _ in range(0, tl.cdiv(n_k_blocks - pid_k, SPLIT_K)):
+        k_start = k_block * BLOCK_SIZE_K
+        k_remaining = K - k_start
         k_mask = offs_k < k_remaining
 
         a = tl.load(
@@ -192,7 +209,7 @@ def fused_moe_kernel_mxfp6(
             b_scale_ptr
             + off_experts * stride_bse
             + offs_bn[None, :] * stride_bsn
-            + ((offs_k[:, None] + BLOCK_SIZE_K * k) // group_size) * stride_bsk
+            + ((offs_k[:, None] + k_start) // group_size) * stride_bsk
         )
         scale_exp = tl.load(b_scale_ptrs, mask=k_mask[:, None], other=0).to(tl.int32)
 
@@ -209,64 +226,66 @@ def fused_moe_kernel_mxfp6(
 
         accumulator = tl.dot(a, b, acc=accumulator)
 
-        a_ptrs += BLOCK_SIZE_K * stride_ak
-        b_lo_ptrs += (BLOCK_SIZE_K * 3 // 4) * stride_bk
-        b_hi_ptrs += (BLOCK_SIZE_K * 3 // 4) * stride_bk
+        k_block += SPLIT_K
+        a_ptrs += SPLIT_K * BLOCK_SIZE_K * stride_ak
+        b_lo_ptrs += SPLIT_K * (BLOCK_SIZE_K * 3 // 4) * stride_bk
+        b_hi_ptrs += SPLIT_K * (BLOCK_SIZE_K * 3 // 4) * stride_bk
 
-    if MUL_ROUTED_WEIGHT:
-        moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0)
-        accumulator = accumulator * moe_weight[:, None]
-
-    accumulator = accumulator.to(compute_type)
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
     c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, accumulator, mask=c_mask)
+    if SPLIT_K == 1:
+        if MUL_ROUTED_WEIGHT:
+            moe_weight = tl.load(
+                topk_weights_ptr + offs_token, mask=token_mask, other=0
+            )
+            accumulator = accumulator * moe_weight[:, None]
+        tl.store(c_ptrs, accumulator.to(compute_type), mask=c_mask)
+    else:
+        # fp32 C, partial reductions combined across K-splits.
+        tl.atomic_add(c_ptrs, accumulator, mask=c_mask)
 
 
-def _mxfp6_moe_config(M: int) -> dict[str, int]:
+def _mxfp6_moe_config(M: int, split_k_ok: bool = False) -> dict[str, int]:
     """Block config, swept on GB10 at the Qwopus3.6-35B-A3B shapes
     (E=256, H=2048, I=512, top_k=8; tools/dgx_ops/mxfp6/
-    tier2_config_sweep.py, 2026-06-12).
+    tier2_config_sweep.py + tier2_autotune_splitk.py, 2026-06-13).
 
     M is the pre-top_k token count. With many experts and top_k=8 the
     per-expert token counts stay small, so moe_align_block_size pads each
     expert to BLOCK_SIZE_M — a 16-row M tile wastes far less padding than
-    64 for every decode-with-MTP batch (measured fastest through M=256,
-    -17% vs the old 64-row tile at M=128/256). Large prefill chunks flip
-    compute-bound and want the fat 128x64x64 tile with grouped L2 reuse
-    (-18% at M=16384).
+    64 for every decode batch. Large prefill chunks flip compute-bound and
+    want the fat 128x64x64 tile with grouped L2 reuse (-18% at M=16384).
+
+    ``split_k_ok``: the caller (GEMM1, no routed weight) permits SPLIT_K>1.
+    The roofline showed decode-M leaves SMs idle on long-K GEMMs; the
+    autotune found SPLIT_K with the BN32/BK64 tile recovers 2.77x at M=1 /
+    1.5x at M=4 / 1.12x at M>=8. SPLIT_K writes via fp32 atomics (caller
+    allocates the fp32 buffer). When split-K is not allowed (w2 / routed),
+    the prior BN64/BK32 SPLIT_K=1 tile is kept.
     """
-    # NOTE: the sweep's M<=16 winner (BN32/BK64) was within noise at the
-    # kernel level (~1%) but regressed conc-1 serving TPS by ~7% (CUDA-graph
-    # decode at M=4); the BN64/BK32 tile is kept for the whole M<=256 range.
-    if M <= 256:
+    if M > 4096:
         return {
-            "BLOCK_SIZE_M": 16,
-            "BLOCK_SIZE_N": 64,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 1,
-            "num_warps": 4,
-            "num_stages": 3,
+            "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8, "SPLIT_K": 1, "num_warps": 8, "num_stages": 3,
         }
-    if M <= 4096:
-        # Measured at M=2048; the 257..4096 span is interpolated between
-        # the two measured regimes.
+    if M > 256:
         return {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": 64,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 1,
-            "num_warps": 4,
+            "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 1, "SPLIT_K": 1, "num_warps": 4, "num_stages": 3,
+        }
+    if split_k_ok:
+        # Decode/low-conc winners (long-K GEMM1): the BN32/BK64 tile that
+        # regressed at SPLIT_K=1 wins decisively once split.
+        split_k = 4 if M <= 4 else 2
+        return {
+            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 1, "SPLIT_K": split_k, "num_warps": 4,
             "num_stages": 3,
         }
     return {
-        "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": 64,
-        "BLOCK_SIZE_K": 64,
-        "GROUP_SIZE_M": 8,
-        "num_warps": 8,
-        "num_stages": 3,
+        "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32,
+        "GROUP_SIZE_M": 1, "SPLIT_K": 1, "num_warps": 4, "num_stages": 3,
     }
 
 
@@ -300,21 +319,36 @@ def invoke_fused_moe_mxfp6_kernel(
     assert topk_weights is not None or not mul_routed_weight
     assert sorted_token_ids.stride(0) == 1
 
+    cfg = dict(config)
+    split_k = cfg.pop("SPLIT_K", 1)
+    # The routed weight scales the full reduction, so it cannot ride a
+    # partial K-split; fall back to a single split when it is applied.
+    if mul_routed_weight and split_k > 1:
+        split_k = 1
+
     num_tokens = A.size(0) * top_k
     EM = sorted_token_ids.size(0)
-    if A.size(0) < config["BLOCK_SIZE_M"]:
+    if A.size(0) < cfg["BLOCK_SIZE_M"]:
         # Small-batch: top_k ids of a token are unique, so the number of
         # populated blocks is bounded by A.size(0) * top_k.
-        EM = min(EM, A.size(0) * top_k * config["BLOCK_SIZE_M"])
+        EM = min(EM, A.size(0) * top_k * cfg["BLOCK_SIZE_M"])
     grid = lambda META: (  # noqa: E731
         triton.cdiv(EM, META["BLOCK_SIZE_M"])
         * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+        split_k,
     )
+
+    # SPLIT_K>1 atomic-accumulates into an fp32 buffer; zero it, then cast
+    # the reduced result into the caller's compute-dtype C.
+    if split_k > 1:
+        c_kernel = torch.zeros_like(C, dtype=torch.float32)
+    else:
+        c_kernel = C
 
     fused_moe_kernel_mxfp6[grid](
         A,
         B_packed,
-        C,
+        c_kernel,
         B_scale,
         topk_weights,
         sorted_token_ids,
@@ -329,19 +363,22 @@ def invoke_fused_moe_mxfp6_kernel(
         B_packed.stride(0),
         B_packed.stride(2),
         B_packed.stride(1),
-        C.stride(1),
-        C.stride(2),
+        c_kernel.stride(1),
+        c_kernel.stride(2),
         B_scale.stride(0),
         B_scale.stride(2),
         B_scale.stride(1),
         group_size=OCP_MX_BLOCK_SIZE,
         MANT_BITS=m_bits,
         EXP_BIAS=bias,
+        SPLIT_K=split_k,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         top_k=top_k,
         compute_type=compute_type,
-        **config,
+        **cfg,
     )
+    if split_k > 1:
+        C.copy_(c_kernel.to(C.dtype))
 
 
 _COMPUTE_TYPES = {
@@ -406,12 +443,16 @@ def fused_experts_mxfp6(
     M = num_tokens
 
     # config_override is a tuning hook (tier2_config_sweep.py); serving uses
-    # the M-keyed heuristic.
-    config = (
-        dict(config_override)
-        if config_override is not None
-        else _mxfp6_moe_config(M)
-    )
+    # the M-keyed heuristic. GEMM1 (w13, long K, no routed weight) may use
+    # SPLIT_K; GEMM2 (w2, short K + routed weight) keeps SPLIT_K=1. Both
+    # configs share BLOCK_SIZE_M so one moe_align serves both launches.
+    if config_override is not None:
+        config_g1 = dict(config_override)
+        config_g2 = dict(config_override)
+    else:
+        config_g1 = _mxfp6_moe_config(M, split_k_ok=True)
+        config_g2 = _mxfp6_moe_config(M, split_k_ok=False)
+    assert config_g1["BLOCK_SIZE_M"] == config_g2["BLOCK_SIZE_M"]
     compute_type = getattr(tl, _COMPUTE_TYPES[hidden_states.dtype])
 
     # cache1 and cache3 can share storage: cache1 is consumed by the
@@ -433,7 +474,7 @@ def fused_experts_mxfp6(
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
         topk_ids,
-        config["BLOCK_SIZE_M"],
+        config_g1["BLOCK_SIZE_M"],
         global_num_experts,
         expert_map,
         ignore_invalid_experts=True,
@@ -450,7 +491,7 @@ def fused_experts_mxfp6(
         num_tokens_post_padded,
         mul_routed_weight=apply_router_weight_on_input,
         top_k=top_k_num,
-        config=config,
+        config=config_g1,
         compute_type=compute_type,
         variant=variant,
     )
@@ -473,7 +514,7 @@ def fused_experts_mxfp6(
         num_tokens_post_padded,
         mul_routed_weight=not apply_router_weight_on_input,
         top_k=1,
-        config=config,
+        config=config_g2,
         compute_type=compute_type,
         variant=variant,
     )
