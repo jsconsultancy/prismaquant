@@ -178,8 +178,8 @@ def test_moe_method_source_pins_codes8_default_and_knob():
     assert '_TIER2_COMPACT_ENV = "PRISMAQUANT_MXFP6_TIER2_COMPACT"' in src
     assert 'os.environ.get(_TIER2_COMPACT_ENV, "0") != "1"' in src
     assert "repack_fp6_to_codes" in src
-    # Tier-3 coexistence: packed kept, codes staged beside it.
-    assert "w13_codes8" in src and "w2_codes8" in src
+    # codes8 and Tier-3 are non-overlapping modes (no double residency).
+    assert "not self.tier3 and _tier2_codes8()" in src
 
 
 def test_bytegather_covers_full_code_and_scale_space():
