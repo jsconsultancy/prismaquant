@@ -255,34 +255,58 @@ def fused_moe_kernel_mxfp3(
 
 
 def _mxfp3_moe_config(M: int, split_k_ok: bool = False) -> dict[str, int]:
-    """Block config mirroring the MXFP6 Tier-2 M-keyed heuristic.
+    """Block config, GB10-swept on the Qwopus3.6-35B-A3B GEMM1 shapes
+    (E=256, H=2048, I=512, top_k=8; tools/dgx_ops/mxfp3/gpu_bench_sweep.py +
+    gpu_sweep_large.py, 2026-06-27).
 
     BLOCK_SIZE_K is a power of two (required by ``tl.arange``); it does NOT need
     to be a multiple of CODES_PER_WORD because the kernel derives the p3_uint4
-    word index / bit shift from the absolute k position per element. Picks track
-    the MXFP6 heuristic (64 prefill, 32 mid/decode). group_size (32) must still
-    divide BLOCK_SIZE_K so the E8M0 scale gather is a single load per tile.
-    GB10 autotuning once the GPU frees may shift these.
+    word index / bit shift from the absolute k position per element. group_size
+    (32) must still divide BLOCK_SIZE_K so the E8M0 scale gather is a single
+    load per tile.
+
+    Swept regimes (best of full BM/BN/BK/SPLIT_K/num_warps grids). There is a
+    real bandwidth->compute transition near M~2048: at/below it the GEMM is
+    DRAM-bound and wants the WIDE BK128 single-pass read of the long K=2048
+    (~29 GB/s ~= the 44.8 GB/s pure-read ceiling, only ~7-13% of the bf16
+    roofline); above it the GEMM goes compute-bound and wants BM128/BK32:
+      - decode M<=256 (split_k_ok): BN32/BK128/SPLIT_K=1. 29.2 GB/s = 65% of
+        the read ceiling; beat the prior BK64+SPLIT_K=4 default 248 vs 354 us
+        (+43%). SPLIT_K=1 also drops the fp32 atomic-add buffer.
+      - mid 256<M<=2048: BM64/BN32/BK128/nw4 (same wide-read, bandwidth-bound;
+        M=512 7.89 ms @ 29.4 GB/s, M=1024 8.32 ms @ 27.8 GB/s -- vs the prior
+        BN64/BK32 mid-tile ~10.3 ms, +25%).
+      - prefill M>2048: BM128/BN64/BK32/nw4 is compute-bound (28% of the bf16
+        tensor-core roofline; only ~5% of nominal BW) -- the inline exp2 dequant
+        per element is the ALU cost, NOT a bandwidth wall. M=4096 15.6 ms vs the
+        prior BK64/nw8 default 17.5 ms (+12%).
     """
-    if M > 4096:
+    if M > 2048:
+        # Prefill is compute/ALU-bound (28% bf16 roofline); the narrow BK32
+        # tile with nw4 minimizes the per-element exp2 dequant overhead.
         return {
-            "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 8, "SPLIT_K": 1, "num_warps": 8, "num_stages": 3,
+            "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 8, "SPLIT_K": 1, "num_warps": 4, "num_stages": 3,
         }
     if M > 256:
+        # Mid range is still DRAM-bound: the wide BK128 single-pass read wins
+        # (matches the decode tile, scaled to BM64). ~29 GB/s ~= read ceiling.
         return {
-            "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 1, "SPLIT_K": 1, "num_warps": 4, "num_stages": 3,
+            "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8, "SPLIT_K": 1, "num_warps": 4, "num_stages": 3,
         }
     if split_k_ok:
-        split_k = 4 if M <= 4 else 2
+        # Decode GEMM1 (long K, no routed weight): the wide BK128 single-pass
+        # read beat split-K decisively in the GB10 sweep (29.2 GB/s, 65% of the
+        # pure-read ceiling). SPLIT_K=1 also avoids the fp32 atomic-add buffer.
         return {
-            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 1, "SPLIT_K": split_k, "num_warps": 4,
+            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1, "SPLIT_K": 1, "num_warps": 4,
             "num_stages": 3,
         }
+    # Decode GEMM2 / routed (split-K disallowed): wide BK128 single-pass too.
     return {
-        "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32,
+        "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1, "SPLIT_K": 1, "num_warps": 4, "num_stages": 3,
     }
 
