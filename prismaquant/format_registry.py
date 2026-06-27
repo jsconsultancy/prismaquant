@@ -157,6 +157,12 @@ FORMAT_ALIASES: dict[str, str] = {
     # scales, serialized as compressed-tensors float-quantized FP8_E4M3.
     "FP8": "FP8_E4M3",
     "FP8_DYNAMIC": "FP8_E4M3",
+    # Uppercase-canonical of NVFP4_2of4. Assignment loaders .upper() format
+    # strings, but the registry key keeps lowercase "of". Alias so
+    # get_format / canonical_format_name / _format_in resolve the 2:4 sparse
+    # format at every input boundary (export coercion, applicability gate,
+    # layer_config render).
+    "NVFP4_2OF4": "NVFP4_2of4",
 }
 
 

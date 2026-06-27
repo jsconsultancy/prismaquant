@@ -30,6 +30,9 @@ def canonicalize_format(entry: dict | str | int) -> str:
         dt = entry.get("data_type")
         bits = int(entry.get("bits", 0))
         if dt == "nv_fp" and bits == 4:
+            if (entry.get("sparse_2of4") or entry.get("structured_2of4")
+                    or entry.get("sparsity_keep") == 0.5):
+                return "NVFP4_2OF4"
             return "NVFP4"
         if dt == "mx_fp" and bits == 3:
             return "MXFP3_E2M0"
@@ -67,6 +70,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
         value = entry.lower()
         if value in ("nvfp4", "fp4", "4"):
             return "NVFP4"
+        if value in ("nvfp4_2of4", "nvfp4_2:4", "nvfp42of4"):
+            return "NVFP4_2OF4"
         if value in ("mxfp3", "mxfp3_e2m0", "mx_fp3"):
             return "MXFP3_E2M0"
         if value in ("mxfp4", "mx_fp4"):
