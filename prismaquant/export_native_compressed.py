@@ -82,12 +82,19 @@ from safetensors.torch import save_file
 from .allocator_candidates import check_format_applicability
 from .fp8_dynamic import fp8_dynamic_weight_qdq
 from .mx_formats import (
+    FP3_ELEMENT_MAX,
+    FP6_CODES_PER_WORD,
     FP6_ELEMENT_MAX,
     e8m0_to_scale,
+    fp3_decode_table,
     fp6_decode_table,
     mxfp8_e4m3_qdq,
+    pack_fp3_codes,
     pack_fp6_codes,
+    pack_fp6_uint4,
+    unpack_fp3_codes,
     unpack_fp6_codes,
+    unpack_fp6_uint4,
 )
 from .serving_profiles import resolve_target_profile
 from .layer_config import (
@@ -576,6 +583,14 @@ class _MXFP4CodecResult:
 
 @dataclass(frozen=True)
 class _MXFP6CodecResult:
+    codes: torch.Tensor
+    packed: torch.Tensor
+    scale: torch.Tensor
+    dequant: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _MXFP3CodecResult:
     codes: torch.Tensor
     packed: torch.Tensor
     scale: torch.Tensor
@@ -1350,7 +1365,7 @@ def _pack_production_cached_2d(
         w_work = w.to(device=target_device, dtype=torch.float32)
         q, qs = quantize_dequantize_mxfp4(w_work, group_size=32)
         return {"weight_packed": q, "weight_scale": qs}
-    if fmt in MXFP6_FORMATS:
+    if fmt in MXFP6_FORMATS or fmt in MXFP6_P6UINT4_FORMATS:
         # MXFP6 RTN is NOT idempotent on its own output: a group whose
         # amax mantissa lands in [1.625, 1.75) rounds to 28/16 = 1.75 on
         # the first pass, which the E8M0 snap rule then rounds UP to a
@@ -1359,6 +1374,7 @@ def _pack_production_cached_2d(
         # dequantized render would silently ship different bytes than
         # render scoring measured — defer to `_quantize_2d` on SOURCE
         # weights, which is bit-identical to the renderer (RTN-only path).
+        # The p6_uint4 layout shares the exact RTN codec, so it defers too.
         return None
     if fmt == "BF16":
         return {"weight": w.to(device=target_device, dtype=torch.bfloat16)}
@@ -2434,6 +2450,268 @@ def _mxfp6_dequantize_2d(
         device=weight_packed.device,
     ).repeat_interleave(group_size, dim=1)
     return vals.reshape(rows, cols) * scale_by_col
+
+
+# ---------------------------------------------------------------------------
+# MXFP6 p6_uint4 packing — the COALESCED Tier-2 layout (fp6 element format,
+# E8M0 per-group scale; docs/gb10-lowbit-sparse-optimization.md §2).
+#
+# Same fp6 element + RTN math as the quark path above (``_mxfp6_grouped_codec``
+# is reused verbatim, so render parity is identical); only the on-disk byte
+# layout differs. Stored bytes follow the p6_uint4 layout (5 fp6 codes / uint32
+# word, ``pack_fp6_uint4`` in mx_formats — bits ``[6j, 6j+6)`` for j=0..4, top
+# 2 bits zero, non-straddling) instead of quark Pack_fp6 (4 codes / 3 bytes,
+# straddling). The fork's vllm_patches/mxfp6 ``dequant_mxfp6_p6uint4`` + the
+# coalesced Triton kernels consume these bytes; the kernel reads flat uint32
+# words and unpacks with ``(word >> 6j) & 0x3F`` at ~86%-of-peak coalescing,
+# which the straddling quark layout cannot achieve (it fell back to 8-bpp
+# codes8). This is the PREFERRED packed/Tier-2 path; the quark layout above
+# stays the Tier-1 quality-validation + Tier-3 (CUTLASS) layout.
+#
+# 6.4 bpp resident (vs 6.0 straddling / 8.0 codes8). format strings:
+# ``mxfp6-{e3m2,e2m3}-p6uint4-pack-quantized``.
+# ---------------------------------------------------------------------------
+MXFP6_P6UINT4_FORMATS = {"MXFP6_E3M2_P6UINT4", "MXFP6_E2M3_P6UINT4"}
+_MXFP6_P6UINT4_ELEMENT_DTYPE = {
+    "MXFP6_E3M2_P6UINT4": "fp6_e3m2",
+    "MXFP6_E2M3_P6UINT4": "fp6_e2m3",
+}
+# Map a p6_uint4 format key to the quark-layout key whose codec produces the
+# identical fp6 codes (only the final packing differs).
+_MXFP6_P6UINT4_TO_QUARK = {
+    "MXFP6_E3M2_P6UINT4": "MXFP6_E3M2",
+    "MXFP6_E2M3_P6UINT4": "MXFP6_E2M3",
+}
+
+
+def _p6uint4_packed_cols(k: int) -> int:
+    """Bytes along K for the p6_uint4 layout: ceil(k / 5) * 4."""
+    n_words = (k + FP6_CODES_PER_WORD - 1) // FP6_CODES_PER_WORD
+    return n_words * 4
+
+
+def quantize_dequantize_mxfp6_p6uint4(
+    weight: torch.Tensor,
+    fmt: str,
+    group_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply MXFP6 RTN with E8M0 per-group scale, packed in p6_uint4.
+
+    On-disk schema (`mxfp6-*-p6uint4-pack-quantized` formats):
+      - weight_packed: uint8, shape (rows, ceil(cols/5) * 4), p6_uint4
+      - weight_scale:  uint8 E8M0, shape (rows, cols // group_size)
+
+    The fp6 codes are produced by the SAME codec as the quark path
+    (:func:`_mxfp6_grouped_codec`), then repacked into the coalesced p6_uint4
+    word layout via :func:`pack_fp6_uint4`.
+    """
+    fmt_u = _canonical_export_format(fmt)
+    if fmt_u not in MXFP6_P6UINT4_FORMATS:
+        raise ValueError(f"not an MXFP6 p6_uint4 format: {fmt}")
+    rows, cols = weight.shape
+    if cols % group_size != 0:
+        raise ValueError(f"MXFP6 group_size={group_size} ∤ {cols}")
+    grouped = weight.float().reshape(rows, cols // group_size, group_size)
+    codec = _mxfp6_grouped_codec(grouped, _MXFP6_P6UINT4_TO_QUARK[fmt_u])
+    # codec.codes is [rows, groups, group_size]; flatten the group axis back
+    # into K, then pack 5 codes / uint32 word (non-straddling).
+    codes_k = codec.codes.reshape(rows, cols)
+    packed = pack_fp6_uint4(codes_k)
+    return packed.reshape(rows, _p6uint4_packed_cols(cols)), codec.scale
+
+
+def quantize_dequantize_mxfp6_p6uint4_packed(
+    packed: torch.Tensor,
+    fmt: str,
+    group_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply MXFP6 RTN (p6_uint4) to a 3D packed-experts tensor `[E, M, N]`."""
+    fmt_u = _canonical_export_format(fmt)
+    if fmt_u not in MXFP6_P6UINT4_FORMATS:
+        raise ValueError(f"not an MXFP6 p6_uint4 format: {fmt}")
+    E, M, N = packed.shape
+    if N % group_size != 0:
+        raise ValueError(f"MXFP6 group_size={group_size} ∤ {N}")
+    grouped = packed.float().reshape(E, M, N // group_size, group_size)
+    codec = _mxfp6_grouped_codec(grouped, _MXFP6_P6UINT4_TO_QUARK[fmt_u])
+    codes_k = codec.codes.reshape(E, M, N)
+    packed_bytes = pack_fp6_uint4(codes_k)
+    return packed_bytes.reshape(E, M, _p6uint4_packed_cols(N)), codec.scale
+
+
+def _mxfp6_p6uint4_dequantize_2d(
+    weight_packed: torch.Tensor,
+    scale: torch.Tensor,
+    fmt: str,
+    k: int,
+    group_size: int = 32,
+) -> torch.Tensor:
+    """Dequantize stored MXFP6 p6_uint4 bytes exactly as the consumer does."""
+    fmt_u = _canonical_export_format(fmt)
+    if fmt_u not in MXFP6_P6UINT4_FORMATS:
+        raise ValueError(f"not an MXFP6 p6_uint4 format: {fmt}")
+    variant = _MXFP6_P6UINT4_ELEMENT_DTYPE[fmt_u]
+    rows = weight_packed.shape[0]
+    if k % group_size != 0:
+        raise ValueError(f"MXFP6 group_size={group_size} ∤ {k}")
+    codes = unpack_fp6_uint4(weight_packed, k).to(torch.long)
+    vals = fp6_decode_table(variant).to(weight_packed.device)[codes]
+    scale_by_col = e8m0_to_scale(
+        scale,
+        device=weight_packed.device,
+    ).repeat_interleave(group_size, dim=1)
+    return vals.reshape(rows, k) * scale_by_col
+
+
+# ---------------------------------------------------------------------------
+# MXFP3_E2M0 packing (fp3 element format, E8M0 per-group scale, p3_uint4).
+#
+# 3-bit MX-style serving format for GB10. Stored bytes follow the p3_uint4
+# layout (10 codes / uint32 word, the format the validated micro-bench
+# spike_packed3_bandwidth.py::_p3_uint4 streams at ~86% of peak bandwidth)
+# with a separate uint8 E8M0 scale tensor mirroring MXFP6/MXFP8. The RTN math
+# is kept operation-for-operation identical to the registry renderer
+# (`format_registry._rtn_fp_codebook` with mx_scale=True on the fp3_e2m0
+# codebook) so the stored bytes dequantize to exactly what render scoring
+# measured. exportable_to_vllm=False until the vLLM Tier-2 kernels are
+# GPU-proven; serving goes through vllm_patches/mxfp3.
+# ---------------------------------------------------------------------------
+MXFP3_FORMATS = {"MXFP3_E2M0"}
+_MXFP3_ELEMENT_DTYPE = {
+    "MXFP3_E2M0": "fp3_e2m0",
+}
+
+# Per-variant (sorted_values, codes_at_sorted_position) lookup tables.
+_FP3_VALUE_CODE_TABLES: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _fp3_value_code_tables(variant: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sorted fp3 value grid plus the fp3 code at each sorted position.
+
+    Drops the redundant -0.0 code (0b100) so every value maps to exactly one
+    code and zeros always encode as +0.
+    """
+    cached = _FP3_VALUE_CODE_TABLES.get(variant)
+    if cached is not None:
+        return cached
+    table = fp3_decode_table(variant)
+    keep = [code for code in range(8) if code != 0b100]
+    vals = table[keep]
+    order = torch.argsort(vals)
+    sorted_vals = vals[order].contiguous()
+    sorted_codes = torch.tensor(keep, dtype=torch.uint8)[order].contiguous()
+    _FP3_VALUE_CODE_TABLES[variant] = (sorted_vals, sorted_codes)
+    return sorted_vals, sorted_codes
+
+
+def _mxfp3_grouped_codec(
+    grouped: torch.Tensor,
+    fmt: str,
+) -> _MXFP3CodecResult:
+    """Return MXFP3 codes, p3_uint4 packed bytes, E8M0 scale, and recon values.
+
+    ``grouped`` must have the 32-value MX block axis last. The amax clamp,
+    E8M0 snap, and bucketize tie-break exactly mirror
+    :func:`_mxfp6_grouped_codec` (and the registry renderer).
+    """
+    fmt_u = _canonical_export_format(fmt)
+    if fmt_u not in MXFP3_FORMATS:
+        raise ValueError(f"not an MXFP3 format: {fmt}")
+    variant = _MXFP3_ELEMENT_DTYPE[fmt_u]
+    grouped_f = grouped.to(torch.float32)
+
+    element_max = float(FP3_ELEMENT_MAX[variant])
+    amax = grouped_f.abs().amax(dim=-1).clamp_min(1e-8)
+    e8m0_unbiased = _mx_base_exponent_from_amax(amax, element_max=element_max)
+    scale = torch.pow(
+        torch.tensor(2.0, device=grouped_f.device, dtype=torch.float32),
+        e8m0_unbiased,
+    )
+    x = grouped_f / scale.unsqueeze(-1)
+
+    cb, code_lut = _fp3_value_code_tables(variant)
+    cb = cb.to(device=x.device)
+    code_lut = code_lut.to(device=x.device)
+    idx = torch.bucketize(x.contiguous(), cb)
+    idx_lo = (idx - 1).clamp_min(0)
+    idx_hi = idx.clamp_max(cb.numel() - 1)
+    lo = cb[idx_lo]
+    hi = cb[idx_hi]
+    choose_hi = (hi - x).abs() < (x - lo).abs()
+    chosen = torch.where(choose_hi, idx_hi, idx_lo)
+    q = cb[chosen]
+    codes = code_lut[chosen]
+
+    # Pack the per-row code stream (flatten the group axis back into K first).
+    lead = codes.shape[:-2]
+    k = int(codes.shape[-2] * codes.shape[-1])
+    codes_k = codes.reshape(*lead, k)
+    packed = pack_fp3_codes(codes_k)
+    e8m0_uint8 = (e8m0_unbiased + 127).to(torch.int32).clamp(0, 255).to(torch.uint8)
+    dequant = q * scale.unsqueeze(-1)
+    return _MXFP3CodecResult(
+        codes=codes,
+        packed=packed,
+        scale=e8m0_uint8,
+        dequant=dequant,
+    )
+
+
+def quantize_dequantize_mxfp3(
+    weight: torch.Tensor,
+    fmt: str,
+    group_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply MXFP3 RTN with E8M0 per-group scale to a 2D weight.
+
+    On-disk schema (`mxfp3-e2m0-pack-quantized` format):
+      - weight_packed: uint8, shape (rows, ceil(cols/10) * 4), p3_uint4
+      - weight_scale:  uint8 E8M0, shape (rows, cols // group_size)
+    """
+    rows, cols = weight.shape
+    if cols % group_size != 0:
+        raise ValueError(f"MXFP3 group_size={group_size} ∤ {cols}")
+    grouped = weight.float().reshape(rows, cols // group_size, group_size)
+    codec = _mxfp3_grouped_codec(grouped, fmt)
+    n_words = (cols + 9) // 10
+    return codec.packed.reshape(rows, n_words * 4), codec.scale
+
+
+def quantize_dequantize_mxfp3_packed(
+    packed: torch.Tensor,
+    fmt: str,
+    group_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply MXFP3 RTN to a 3D packed-experts tensor `[E, M, N]`."""
+    E, M, N = packed.shape
+    if N % group_size != 0:
+        raise ValueError(f"MXFP3 group_size={group_size} ∤ {N}")
+    grouped = packed.float().reshape(E, M, N // group_size, group_size)
+    codec = _mxfp3_grouped_codec(grouped, fmt)
+    n_words = (N + 9) // 10
+    return codec.packed.reshape(E, M, n_words * 4), codec.scale
+
+
+def _mxfp3_dequantize_2d(
+    weight_packed: torch.Tensor,
+    scale: torch.Tensor,
+    fmt: str,
+    k: int,
+    group_size: int = 32,
+) -> torch.Tensor:
+    """Dequantize stored MXFP3 p3_uint4 bytes exactly as the consumer does."""
+    fmt_u = _canonical_export_format(fmt)
+    variant = _MXFP3_ELEMENT_DTYPE[fmt_u]
+    rows = weight_packed.shape[0]
+    if k % group_size != 0:
+        raise ValueError(f"MXFP3 group_size={group_size} ∤ {k}")
+    codes = unpack_fp3_codes(weight_packed, k).to(torch.long)
+    vals = fp3_decode_table(variant).to(weight_packed.device)[codes]
+    scale_by_col = e8m0_to_scale(
+        scale,
+        device=weight_packed.device,
+    ).repeat_interleave(group_size, dim=1)
+    return vals.reshape(rows, k) * scale_by_col
 
 
 def _mxfp8_quantize_grouped(
@@ -4107,6 +4385,20 @@ def _quantize_2d(
             weight.to(torch.float32), fmt, group_size=32,
         )
         return {"weight_packed": wp, "weight_scale": ws}
+    if fmt in MXFP6_P6UINT4_FORMATS:
+        # Coalesced Tier-2 layout (p6_uint4). Same fp6 RTN/codes as the quark
+        # path; only the packing differs (5 codes/uint32, non-straddling).
+        wp, ws = quantize_dequantize_mxfp6_p6uint4(
+            weight.to(torch.float32), fmt, group_size=32,
+        )
+        return {"weight_packed": wp, "weight_scale": ws}
+    if fmt in MXFP3_FORMATS:
+        # Tier-2 serving format (p3_uint4). RTN only, bit-identical to the
+        # registry renderer (no GPTQ/scale-sweep levers wired for fp3 yet).
+        wp, ws = quantize_dequantize_mxfp3(
+            weight.to(torch.float32), fmt, group_size=32,
+        )
+        return {"weight_packed": wp, "weight_scale": ws}
     if fmt == "BF16":
         return {"weight": weight.to(torch.bfloat16)}
     raise ValueError(f"unsupported format: {fmt}")
@@ -4153,6 +4445,14 @@ def _quantize_3d_packed(packed: torch.Tensor, fmt: str) -> dict[str, torch.Tenso
         return {"weight_packed": wp, "weight_scale": ws}
     if fmt in MXFP6_FORMATS:
         wp, ws = quantize_dequantize_mxfp6_packed(packed, fmt, group_size=32)
+        return {"weight_packed": wp, "weight_scale": ws}
+    if fmt in MXFP6_P6UINT4_FORMATS:
+        wp, ws = quantize_dequantize_mxfp6_p6uint4_packed(
+            packed, fmt, group_size=32
+        )
+        return {"weight_packed": wp, "weight_scale": ws}
+    if fmt in MXFP3_FORMATS:
+        wp, ws = quantize_dequantize_mxfp3_packed(packed, fmt, group_size=32)
         return {"weight_packed": wp, "weight_scale": ws}
     raise ValueError(f"unsupported format for packed-MoE: {fmt}")
 
@@ -5852,6 +6152,36 @@ def _mxfp6_scheme(format_str: str) -> dict:
 
 MXFP6_E3M2_SCHEME = _mxfp6_scheme("mxfp6-e3m2-pack-quantized")
 MXFP6_E2M3_SCHEME = _mxfp6_scheme("mxfp6-e2m3-pack-quantized")
+# Coalesced p6_uint4 packed layout (preferred Tier-2 path). Same W6A16
+# QuantizationArgs (num_bits=6, group 32, float, uint8 scales); only the
+# `format` string distinguishes the on-disk packing so the served scheme
+# routes to the coalesced uint32-word kernels (vllm_patches/mxfp6).
+MXFP6_E3M2_P6UINT4_SCHEME = _mxfp6_scheme("mxfp6-e3m2-p6uint4-pack-quantized")
+MXFP6_E2M3_P6UINT4_SCHEME = _mxfp6_scheme("mxfp6-e2m3-p6uint4-pack-quantized")
+
+
+def _mxfp3_scheme(format_str: str) -> dict:
+    # W3A16 Tier-2 serving format (GB10 p3_uint4 Triton MoE scheme). Weight-
+    # only, mirroring the MXFP6 bridge: QuantizationArgs has no fp3 e/m split,
+    # so the per-group `format` string carries the element variant. Explicit
+    # uint8 scale/zp dtypes keep compressed-tensors' QuantizationArgs validator
+    # from inferring a pytorch dtype for 3-bit floats (it can't —
+    # `pytorch_dtype()` raises for float num_bits != 4/8). No
+    # `input_activations` entry: activations stay BF16.
+    return {
+        "format": format_str,
+        "weights": {
+            "num_bits": 3, "type": "float", "strategy": "group",
+            "group_size": 32,
+            "symmetric": True, "dynamic": False,
+            "scale_dtype": "torch.uint8",
+            "zp_dtype": "torch.uint8",
+            "observer": "memoryless_minmax",
+        },
+    }
+
+
+MXFP3_E2M0_SCHEME = _mxfp3_scheme("mxfp3-e2m0-pack-quantized")
 # Source-FP8 passthrough. Emitted for Linears whose source checkpoint
 # already stores `.weight` as fp8_e4m3fn + `.weight_scale_inv` fp32 at
 # 128×128 block granularity (MiniMax-M2/M2.7, DeepSeek V3, several
@@ -6048,6 +6378,9 @@ FORMAT_SCHEME = {
     "MXFP4": MXFP4_SCHEME,
     "MXFP6_E3M2": MXFP6_E3M2_SCHEME,
     "MXFP6_E2M3": MXFP6_E2M3_SCHEME,
+    "MXFP6_E3M2_P6UINT4": MXFP6_E3M2_P6UINT4_SCHEME,
+    "MXFP6_E2M3_P6UINT4": MXFP6_E2M3_P6UINT4_SCHEME,
+    "MXFP3_E2M0": MXFP3_E2M0_SCHEME,
     "MXFP8": MXFP8_SCHEME,
     "MXFP8_E4M3": MXFP8_SCHEME,
     "MXFP8_E5M2": MXFP8_SCHEME,

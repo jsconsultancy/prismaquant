@@ -944,6 +944,7 @@ def _batched_int_rtn(stacked_w: torch.Tensor, bits: int, group_size: int,
 # keeps the registry simple.  New formats just declare which family they're
 # in via their weight_element_dtype.
 _CODEBOOK_NAMES = {
+    "fp3_e2m0": "_e2m0",
     "fp4_e2m1": "_e2m1",
     "fp6_e3m2": "_e3m2",
     "fp6_e2m3": "_e2m3",

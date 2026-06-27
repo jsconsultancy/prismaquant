@@ -70,14 +70,22 @@ DISPATCH_INSERT = """        if self._is_mxfp6(weight_quant):  # [mxfp6-patch]
                     "MXFP6 Tier-1 bridge is weight-only (W6A16); got an "
                     "input_activations quantization entry"
                 )
+            # The format string carries both the fp6 element variant AND the
+            # on-disk packing: quark Pack_fp6 ("...-pack-quantized", Tier-1
+            # quality / Tier-3) vs the coalesced p6_uint4 layout
+            # ("...-p6uint4-pack-quantized", the preferred Tier-2 packed path).
             if format == "mxfp6-e3m2-pack-quantized":
                 return CompressedTensorsW6A16Mxfp6("fp6_e3m2")
             if format == "mxfp6-e2m3-pack-quantized":
                 return CompressedTensorsW6A16Mxfp6("fp6_e2m3")
+            if format == "mxfp6-e3m2-p6uint4-pack-quantized":
+                return CompressedTensorsW6A16Mxfp6("fp6_e3m2", p6uint4=True)
+            if format == "mxfp6-e2m3-p6uint4-pack-quantized":
+                return CompressedTensorsW6A16Mxfp6("fp6_e2m3", p6uint4=True)
             raise ValueError(
                 "6-bit float weights need an explicit "
-                "mxfp6-{e3m2,e2m3}-pack-quantized format string to select "
-                f"the fp6 element variant; got {format!r}"
+                "mxfp6-{e3m2,e2m3}[-p6uint4]-pack-quantized format string to "
+                f"select the fp6 element variant + layout; got {format!r}"
             )
 
 """
@@ -93,18 +101,25 @@ MOE_DISPATCH_INSERT = """        if quant_config._is_mxfp6(weight_quant):  # [mx
                     "MXFP6 Tier-1 MoE bridge is weight-only (W6A16); got an "
                     "input_activations quantization entry"
                 )
+            # See the dense branch: the format string selects element variant
+            # + packing (quark Pack_fp6 vs coalesced p6_uint4).
+            p6uint4 = False
             if format == "mxfp6-e3m2-pack-quantized":
                 variant = "fp6_e3m2"
             elif format == "mxfp6-e2m3-pack-quantized":
                 variant = "fp6_e2m3"
+            elif format == "mxfp6-e3m2-p6uint4-pack-quantized":
+                variant, p6uint4 = "fp6_e3m2", True
+            elif format == "mxfp6-e2m3-p6uint4-pack-quantized":
+                variant, p6uint4 = "fp6_e2m3", True
             else:
                 raise ValueError(
                     "MXFP6 MoE weights need an explicit "
-                    "mxfp6-{e3m2,e2m3}-pack-quantized format string to "
-                    f"select the fp6 element variant; got {format!r}"
+                    "mxfp6-{e3m2,e2m3}[-p6uint4]-pack-quantized format string "
+                    f"to select the fp6 element variant + layout; got {format!r}"
                 )
             return CompressedTensorsW6A16Mxfp6MoEMethod(
-                layer.moe_config, variant
+                layer.moe_config, variant, p6uint4=p6uint4
             )
 
 """

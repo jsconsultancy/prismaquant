@@ -243,3 +243,129 @@ def dequant_mxfp6_bytegather(
     return (mant.to(torch.float32) * torch.exp2(pow2.to(torch.float32))).to(
         float_dtype
     )
+
+
+# ---------------------------------------------------------------------------
+# p6_uint4 — the COALESCED Tier-2 layout (docs/gb10-lowbit-sparse-optimization
+# .md §2). 5 fp6 codes per little-endian uint32 word, bits ``[6j, 6j+6)`` for
+# j = 0..4, top 2 bits zero padding. Codes NEVER straddle a 32-bit boundary,
+# so the served kernel reads flat coalesced uint32 words and unpacks each with
+# ``(word >> (6*j)) & 0x3F`` — the exact pattern (one element-width up) that
+# let MXFP3's p3_uint4 stream at ~86% of peak DRAM bandwidth.
+#
+# This FIXES the gap that forced the quark 4-into-3-byte layout onto the 8-bpp
+# ``codes8`` fallback to read coalesced (which defeats the size win, 8 bpp ==
+# FP8): p6_uint4 is 6.4 bpp AND coalesced. The export authority for these
+# bytes is ``prismaquant.mx_formats.pack_fp6_uint4`` / ``unpack_fp6_uint4``;
+# this is the served twin. The quark ``Pack_fp6`` byte-gather path above stays
+# as the Tier-1 quality-validation / documented fallback layout.
+# ---------------------------------------------------------------------------
+# Codes-per-uint32-word in the p6_uint4 layout (bits [0,30); top 2 bits pad).
+P6_CODES_PER_WORD = 5
+P6_BYTES_PER_WORD = 4
+
+
+def unpack_fp6_p6uint4_codes(packed: torch.Tensor, k: int) -> torch.Tensor:
+    """p6_uint4 bytes -> ``k`` uint8 fp6 codes (inverse of pack_fp6_uint4).
+
+    ``packed`` is uint8 ``[..., ceil(k/5) * 4]``; ``k`` is the logical code
+    count (the pad codes in the final word are dropped). Mirrors
+    ``mxfp3_dequant.unpack_fp3_codes`` one width up.
+    """
+    if packed.dtype != torch.uint8:
+        raise ValueError(f"fp6 packed tensor must be uint8, got {packed.dtype}")
+    n_words = (k + P6_CODES_PER_WORD - 1) // P6_CODES_PER_WORD
+    if packed.shape[-1] != n_words * P6_BYTES_PER_WORD:
+        raise ValueError(
+            f"fp6 p6_uint4 packed last dim {packed.shape[-1]} inconsistent "
+            f"with k={k} (expected {n_words * P6_BYTES_PER_WORD})"
+        )
+    lead = packed.shape[:-1]
+    p = packed.reshape(-1, n_words, P6_BYTES_PER_WORD).to(torch.int64)
+    words = p[..., 0] | (p[..., 1] << 8) | (p[..., 2] << 16) | (p[..., 3] << 24)
+    shifts = 6 * torch.arange(
+        P6_CODES_PER_WORD, device=p.device, dtype=torch.int64
+    )
+    codes = (words.unsqueeze(-1) >> shifts) & 0x3F
+    codes = codes.reshape(codes.shape[0], n_words * P6_CODES_PER_WORD)[:, :k]
+    return codes.to(torch.uint8).reshape(*lead, k)
+
+
+def dequant_mxfp6_p6uint4(
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+    variant: str,
+    float_dtype: torch.dtype,
+    k: int,
+    group_size: int = OCP_MX_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Coalesced twin of the p6_uint4 Tier-2 Triton kernel's B decode.
+
+    Implements EXACTLY the per-element index math + fused-exponent decode the
+    GPU kernel runs on the p6_uint4 layout: code ``k`` lives in word
+    ``k // 5`` at bit ``6 * (k % 5)``, unpacked via ``(word >> shift) & 0x3F``,
+    then decoded as the fp6 minifloat (quark semantics: subnormals at
+    ``e == 0``, no inf/nan) fused with the E8M0 group scale into one exact
+    power-of-two scaling — identical math to :func:`dequant_mxfp6_bytegather`,
+    only the unpack (coalesced uint32 word vs straddling two-byte gather)
+    differs. The CPU suite pins this against :func:`dequant_mxfp6` so the
+    served bytes reconstruct the exporter's values bit-exactly; GPU
+    kernel-vs-reference parity is exercised in the derived image.
+
+    ``weight_packed``: uint8 ``[..., ceil(K/5) * 4]`` (p6_uint4);
+    ``weight_scale``: uint8 E8M0 ``[..., K // group_size]``;
+    ``k``: the logical reduction dim K (number of fp6 codes per row).
+    Returns ``float_dtype`` ``[..., K]``.
+
+    Test/reference helper — serving uses the Triton kernel itself.
+    """
+    if weight_packed.dtype != torch.uint8:
+        raise ValueError(
+            f"MXFP6 weight_packed must be uint8, got {weight_packed.dtype}"
+        )
+    if weight_scale.dtype != torch.uint8:
+        raise ValueError(
+            f"MXFP6 weight_scale must be uint8 E8M0, got {weight_scale.dtype}"
+        )
+    if variant not in FP6_VARIANTS:
+        raise ValueError(
+            f"unknown fp6 variant {variant!r}; expected one of "
+            f"{sorted(FP6_VARIANTS)}"
+        )
+    if k % group_size != 0:
+        raise ValueError(f"MXFP6 group_size={group_size} does not divide K={k}")
+    if weight_scale.shape[-1] != k // group_size:
+        raise ValueError(
+            f"MXFP6 scale shape {tuple(weight_scale.shape)} inconsistent with "
+            f"K={k}, group_size={group_size}"
+        )
+    e_bits, m_bits = FP6_VARIANTS[variant]
+    bias = (1 << (e_bits - 1)) - 1
+    n_words = (k + P6_CODES_PER_WORD - 1) // P6_CODES_PER_WORD
+    if weight_packed.shape[-1] != n_words * P6_BYTES_PER_WORD:
+        raise ValueError(
+            f"MXFP6 p6_uint4 packed last dim {weight_packed.shape[-1]} "
+            f"inconsistent with K={k} (expected {n_words * P6_BYTES_PER_WORD})"
+        )
+
+    lead = weight_packed.shape[:-1]
+    p = weight_packed.reshape(-1, n_words, P6_BYTES_PER_WORD).to(torch.int32)
+    words = p[..., 0] | (p[..., 1] << 8) | (p[..., 2] << 16) | (p[..., 3] << 24)
+    kk = torch.arange(k, device=weight_packed.device)
+    word_idx = kk // P6_CODES_PER_WORD
+    bit_shift = (kk % P6_CODES_PER_WORD) * 6
+    code = (words[..., word_idx] >> bit_shift) & 0x3F
+
+    # Flatten the scale's leading dims to match the flattened `code` above so a
+    # 3D [E, N, K//gs] expert-stack scale broadcasts correctly (mirrors the quark
+    # dequant_mxfp6 path). Without this, code is [E*N, K] but scale stays
+    # [E, N, K] -> shape mismatch on the pow2 add.
+    scale_2d = weight_scale.reshape(-1, weight_scale.shape[-1])
+    scale_exp = scale_2d.to(torch.int32).repeat_interleave(group_size, dim=-1)
+    exp_field = (code >> m_bits) & ((1 << (5 - m_bits)) - 1)
+    mant = code & ((1 << m_bits) - 1)
+    mant = torch.where(exp_field == 0, mant, mant | (1 << m_bits))
+    mant = torch.where((code >> 5) == 1, -mant, mant)
+    pow2 = exp_field.clamp_min(1) - (bias + m_bits) + scale_exp - 127
+    out = mant.to(torch.float32) * torch.exp2(pow2.to(torch.float32))
+    return out.reshape(*lead, k).to(float_dtype)

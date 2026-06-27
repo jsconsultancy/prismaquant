@@ -38,6 +38,7 @@ from prismaquant.mx_formats import (
     mxfp8_e4m3_activation_qdq_vllm,
     mxfp8_e4m3_weight_qdq,
 )
+from prismaquant.sparse_nvfp4 import nvfp4_2of4_qdq
 
 
 @dataclass
@@ -52,6 +53,11 @@ class FormatSpec:
     act_bits: int | None = None   # None = no activation quant (W8A16)
     act_dtype_name: str | None = None
     act_group_size: int | None = None
+    # N:M structured sparsity: fraction of weight elements stored (1.0 = dense)
+    # and sparsity index-metadata bits per ORIGINAL param (2:4 = 4b/4 = 1.0).
+    # Defaults leave every existing dense format's accounting unchanged.
+    sparsity_keep: float = 1.0
+    meta_bits_per_param: float = 0.0
     family: str = "generic"       # "nv", "mx", "int", "fp"
     min_capability_sm: int = 80   # minimum CUDA compute capability
     # Registry-level serving truth (audit_questions.md Q1/Q2): True only
@@ -87,7 +93,11 @@ class FormatSpec:
         if self.scale_block_shape is not None:
             rows, cols = self.scale_block_shape
             return float(self.weight_bits) + float(self.scale_bits) / (rows * cols)
-        return float(self.weight_bits) + float(self.scale_bits) / self.group_size
+        return (
+            float(self.weight_bits) * self.sparsity_keep
+            + self.meta_bits_per_param
+            + float(self.scale_bits) / self.group_size
+        )
 
     def scale_count_for_shape(self, shape: tuple[int, ...]) -> int:
         """Return the number of scale values needed for a tensor shape.
@@ -126,9 +136,10 @@ class FormatSpec:
     def memory_bytes_for_shape(self, shape: tuple[int, ...]) -> int:
         """Exact-ish serialized size for a tensor in this format."""
         n_params = int(math.prod(shape)) if len(shape) else 1
-        weight_bytes = math.ceil(n_params * self.weight_bits / 8.0)
+        weight_bytes = math.ceil(n_params * self.sparsity_keep * self.weight_bits / 8.0)
+        meta_bytes = math.ceil(n_params * self.meta_bits_per_param / 8.0)
         scale_bytes = math.ceil(self.scale_count_for_shape(shape) * self.scale_bits / 8.0)
-        return weight_bytes + scale_bytes
+        return weight_bytes + meta_bytes + scale_bytes
 
     def effective_bits_for_shape(self, shape: tuple[int, ...]) -> float:
         n_params = int(math.prod(shape)) if len(shape) else 1
@@ -205,6 +216,30 @@ def _rtn_uniform_int(w: torch.Tensor, bits: int, group_size: int,
         zp = torch.round(-w_min / scale.clamp_min(1e-8))
         q = torch.round(w2 / scale.clamp_min(1e-8) + zp).clamp(0, levels)
         w_rec = (q - zp) * scale
+    return w_rec.reshape(orig_shape).to(w.dtype)
+
+
+def _rtn_binary(w: torch.Tensor, group_size: int) -> torch.Tensor:
+    """BitNet-b1 1-bit RTN reference: ``sign(w) * per-group mean(|w|)``.
+
+    Each weight is encoded by its sign only; the reconstructed magnitude is the
+    per-group mean absolute value, which is the L2-optimal single scalar for a
+    fixed sign pattern (d/ds of ``sum (s*sign(w) - w)^2`` gives
+    ``s* = mean|w|``). So the stored per-group scale IS the magnitude — the
+    decode convention is ``(2*bit - 1) * scale`` (bit 0 -> -1, bit 1 -> +1, see
+    ``mx_formats.pack_bin1``). ``sign(0)`` is 0 in torch; the rare exact-zero
+    weight therefore reconstructs to 0 rather than ±scale, which is the lowest-
+    error choice and matches what a sign-bit packer would store for code 0/1.
+    """
+    orig_shape = w.shape
+    in_f = w.shape[-1]
+    w2 = w.reshape(-1, in_f).float()
+    if group_size > 0 and group_size < in_f:
+        w2 = w2.reshape(-1, in_f // group_size, group_size)
+    else:
+        w2 = w2.unsqueeze(1)
+    scale = w2.abs().mean(dim=-1, keepdim=True)
+    w_rec = torch.sign(w2) * scale
     return w_rec.reshape(orig_shape).to(w.dtype)
 
 
@@ -323,6 +358,47 @@ def _e2m3_codebook() -> torch.Tensor:
     return torch.unique(fp6_decode_table("fp6_e2m3"))
 
 
+def _e2m0_codebook() -> torch.Tensor:
+    # 3-bit FP e2m0: 1 sign + 2 exp + 0 mantissa. Bias 2**(e_bits-1)-1 = 1,
+    # no inf/nan, e == 0 -> 0. Magnitude grid {0, 1, 2, 4}; element_max 4.0.
+    #
+    # Why a minifloat (not INT3) at 3-bit with an MX E8M0 group scale: the
+    # E8M0 scale snaps to a power of two, so the group max-abs lands anywhere
+    # in [2^k, 2^(k+1)) and the normalized values span a FULL octave. A
+    # uniform INT3 grid {0,±1,±2,±3} wastes most of its levels across that
+    # octave; the exponential e2m0 grid composes multiplicatively with the
+    # E8M0 scale (the same reason MXFP4 e2m1 beats INT4). On group-32 RTN with
+    # the pow2-snapped scale, e2m0 measured ~2-2.4x lower MSE than INT3/e1m1
+    # across Gaussian / Student-t / Laplace weight blocks (CPU sweep).
+    vals = [0.0, 1.0, 2.0, 4.0]
+    signed = [0.0] + [+v for v in vals[1:]] + [-v for v in vals[1:]]
+    return torch.tensor(sorted(set(signed)), dtype=torch.float32)
+
+
+def _e1m1_codebook() -> torch.Tensor:
+    # 2-bit FP e1m1: 1 sign + 1 exp + 1 mantissa, bias 2**(e_bits-1)-1 = 0,
+    # no inf/nan, SUBNORMAL at e == 0 (no zero code). With bias 0 the magnitude
+    # grid is {subnormal m=1 -> 0.5*2**(1-0)=1.0 ... } — degenerate, so we use
+    # the no-zero 2-level magnitude grid {1, 1.5} that the design note calls
+    # out ("{±1,±1.5} no-zero"), giving 4 signed codes {-1.5,-1,+1,+1.5}.
+    #
+    # Why a NO-ZERO minifloat (not INT2 {-2,-1,0,1}) under an E8M0 octave scale,
+    # mirroring the _e2m0_codebook rationale: the pow2-snapped group scale puts
+    # the group max-abs anywhere in [2^k, 2^(k+1)), so normalized magnitudes
+    # span a full octave clustered near the top. A symmetric no-zero pair
+    # {1, 1.5} spends both of its 2 magnitude levels INSIDE that occupied
+    # octave; a uniform INT2 grid burns a level on exact 0 (rare for dense
+    # weights) and on -2 (out of the [1,2) octave after scaling), wasting half
+    # its codes — the same multiplicative-composition argument that made e2m0
+    # beat INT3 at 3-bit. At 2 bits there are only 4 codes total so this is a
+    # coarse element either way; the INT2 control (INT2_W2A16_g32) is registered
+    # alongside so the choice is settled by a measured group-32 RTN MSE sweep on
+    # the DGX (the open question flagged in §3), exactly as INT3 vs fp3_e2m0 was.
+    vals = [1.0, 1.5]
+    signed = [+v for v in vals] + [-v for v in vals]
+    return torch.tensor(sorted(set(signed)), dtype=torch.float32)
+
+
 def _e4m3_codebook() -> torch.Tensor:
     # 8-bit FP e4m3 (no inf). 256 codes, covering ±448.
     # We compute it analytically from the OCP FP8 spec (nan reserved).
@@ -353,6 +429,8 @@ def _e5m2_codebook() -> torch.Tensor:
 
 
 _CODEBOOKS = {
+    "e1m1_2bit": _e1m1_codebook(),
+    "fp3_e2m0": _e2m0_codebook(),
     "fp4_e2m1": _e2m1_codebook(),
     "fp6_e3m2": _e3m2_codebook(),
     "fp6_e2m3": _e2m3_codebook(),
@@ -604,12 +682,61 @@ register_format(FormatSpec(
     quantize_dequantize=_make_rtn("fp4_e2m1", 16),
     activation_quantize_dequantize=lambda x: x,
 ))
+# NVFP4 2:4-structured-sparse (GB10 sm_121a). 2 of every 4 weights along K are
+# kept (top-magnitude) + NVFP4-quantized; ~3.5 bpp (2 weight + 1 meta + 0.5
+# scale). The mxf4nvf4 sparse MMA runs ~1 PFLOP (2x dense) -> 2x prefill; the
+# ~3.0/4.0 weight+meta byte ratio -> ~1.25-1.3x decode. 50% structured pruning
+# is lossy, so the allocator should assign this only to the least-sensitive
+# Linears (KL-guarded). exportable_to_vllm=False until the sparse mma.sp serving
+# kernel lands (see prismaquant/sparse_nvfp4.py + docs/gb10-lowbit-sparse-
+# optimization.md).
+register_format(FormatSpec(
+    name="NVFP4_2of4",
+    exportable_to_vllm=False,
+    weight_bits=4, group_size=16, scale_bits=8, scale_dtype_name="fp8_e4m3",
+    weight_element_dtype="fp4_e2m1",
+    sparsity_keep=0.5, meta_bits_per_param=1.0,
+    act_bits=4, act_dtype_name="fp4_e2m1", act_group_size=16,
+    family="nv", min_capability_sm=121,
+    autoround_config=lambda: _nv_autoround(4, 16, 4),
+    quantize_dequantize=nvfp4_2of4_qdq,
+    activation_quantize_dequantize=_make_rtn("fp4_e2m1", 16),
+))
 
-# MXFP4 / MXFP8_E4M3 / MXFP8_E5M2 / MXFP6 variants
+# MXFP3 / MXFP4 / MXFP8_E4M3 / MXFP8_E5M2 / MXFP6 variants
 # (OCP MX, group_size=32, E8M0 scales)
 # All MX formats use mx_scale=True so RTN models the actual E8M0 power-of-two
 # per-block scale used by the serving path. Without this the measured RTN
 # error would be slightly optimistic vs what the kernel actually produces.
+
+# MXFP3_E2M0 — 3-bit MX-style serving format for GB10 (Blackwell sm_121a).
+# Element = fp3_e2m0 (1 sign + 2 exp + 0 mantissa, magnitude grid {0,1,2,4}),
+# group_size 32 with a uint8 E8M0 power-of-two scale. On GB10 decode is
+# DRAM-bandwidth-bound, so a 3-bit weight reads fewer bytes and decodes faster
+# than NVFP4 IF streamed coalesced. The validated micro-bench
+# (spike_packed3_bandwidth.py) proved the p3_uint4 packing (10 codes / uint32
+# word, codes never straddle a 32-bit boundary) streams at ~86% of peak DRAM
+# bandwidth (~1.35x NVFP4 weights/sec) — beating the sub-byte coalescing wall
+# that forced MXFP6 onto its 8-bpp codes8 fallback. The element is a minifloat
+# (not INT3) because the pow2-snapped E8M0 scale leaves a full octave of
+# intra-group dynamic range that only an exponent-bearing element captures
+# efficiently (measured ~2-2.4x lower group-32 RTN MSE vs INT3).
+#
+# exportable_to_vllm=True: the export packer + vLLM Tier-2 kernels
+# (vllm_patches/mxfp3) are authored, CPU-round-trip validated, AND served by
+# the fork-derived image dgx-vllm-eugr-nightly-mxfp6mxfp3 (p3_uint4 Triton
+# MoE scheme via compressed-tensors). Like MXFP6 this is a research serving
+# bridge — derived image only, not a production default.
+register_format(FormatSpec(
+    name="MXFP3_E2M0",
+    exportable_to_vllm=True,
+    weight_bits=3, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
+    weight_element_dtype="fp3_e2m0", act_bits=None,
+    family="mx", min_capability_sm=100,
+    autoround_config=lambda: _mx_autoround(3, 32, 16, "fp3_e2m0"),
+    quantize_dequantize=_make_rtn("fp3_e2m0", 32, mx_scale=True),
+    activation_quantize_dequantize=lambda x: x,
+))
 register_format(FormatSpec(
     name="MXFP4",
     weight_bits=4, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
@@ -639,6 +766,45 @@ register_format(FormatSpec(
     weight_bits=6, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
     weight_element_dtype="fp6_e2m3", act_bits=6, act_dtype_name="fp6_e2m3",
     act_group_size=32, family="mx", min_capability_sm=100,
+    autoround_config=lambda: _mx_autoround(6, 32, 6, "fp6_e2m3"),
+    quantize_dequantize=_make_rtn("fp6_e2m3", 32, mx_scale=True),
+    activation_quantize_dequantize=_make_rtn("fp6_e2m3", 32, mx_scale=True),
+))
+# MXFP6 p6_uint4 — the COALESCED Tier-2 packed layout (docs/gb10-lowbit-sparse-
+# optimization.md §2). Identical fp6 element + E8M0 RTN math as the quark
+# MXFP6_E3M2/E2M3 above (same quantize_dequantize, so render/MSE scoring is
+# bit-identical) — ONLY the on-disk packing differs: 5 fp6 codes per uint32
+# word (non-straddling) instead of quark Pack_fp6 (4 codes / 3 bytes,
+# straddling). The export packer emits the distinct
+# `mxfp6-{e3m2,e2m3}-p6uint4-pack-quantized` format string and the fork's
+# coalesced Triton kernels (vllm_patches/mxfp6) consume it: the kernel reads
+# flat uint32 words and unpacks `(word >> 6j) & 0x3F` at ~86%-of-peak
+# coalescing, the actual fix for the sub-byte stall that forced the quark path
+# onto its 8-bpp codes8 fallback. This is the PREFERRED packed/Tier-2 layout;
+# the quark variants stay the Tier-1 quality-validation + Tier-3 (CUTLASS)
+# layout.
+#
+# exportable_to_vllm=False, min_capability_sm=121: the export packer + the
+# coalesced dequant twin are CPU-round-trip + parity validated, but the GPU
+# Triton GEMM correctness, the AGENTS.md rule-4 TPS gate on target shapes, and
+# the eugr-mxfp6 image rebuild are still pending the DGX. Flip to True only
+# after those pass (mirrors the GPU-unproven low-bit codecs in §3).
+register_format(FormatSpec(
+    name="MXFP6_E3M2_P6UINT4",
+    exportable_to_vllm=False,
+    weight_bits=6, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
+    weight_element_dtype="fp6_e3m2", act_bits=6, act_dtype_name="fp6_e3m2",
+    act_group_size=32, family="mx", min_capability_sm=121,
+    autoround_config=lambda: _mx_autoround(6, 32, 6, "fp6_e3m2"),
+    quantize_dequantize=_make_rtn("fp6_e3m2", 32, mx_scale=True),
+    activation_quantize_dequantize=_make_rtn("fp6_e3m2", 32, mx_scale=True),
+))
+register_format(FormatSpec(
+    name="MXFP6_E2M3_P6UINT4",
+    exportable_to_vllm=False,
+    weight_bits=6, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
+    weight_element_dtype="fp6_e2m3", act_bits=6, act_dtype_name="fp6_e2m3",
+    act_group_size=32, family="mx", min_capability_sm=121,
     autoround_config=lambda: _mx_autoround(6, 32, 6, "fp6_e2m3"),
     quantize_dequantize=_make_rtn("fp6_e2m3", 32, mx_scale=True),
     activation_quantize_dequantize=_make_rtn("fp6_e2m3", 32, mx_scale=True),
@@ -720,6 +886,81 @@ register_format(FormatSpec(
     family="int", min_capability_sm=70,
     autoround_config=lambda: _int_autoround(4, 128, 16),
     quantize_dequantize=lambda w: _rtn_uniform_int(w, 4, 128),
+    activation_quantize_dequantize=lambda x: x,
+))
+# Research-only INT3 baseline for the 3-bit element study (group_size 32 to
+# match MXFP3_E2M0's scale granularity). Symmetric uniform-integer levels
+# {0,±1,±2,±3} with a continuous fp16 max-abs scale — NOT the MX E8M0 grid,
+# so it is not the p3_uint4 serving format. Kept exportable_to_vllm=False:
+# this is the quality-comparison control that justifies choosing the e2m0
+# minifloat element over a uniform integer at 3-bit (see MXFP3_E2M0).
+register_format(FormatSpec(
+    name="INT3_W3A16_g32",
+    exportable_to_vllm=False,
+    weight_bits=3, group_size=32, scale_bits=16, scale_dtype_name="fp16",
+    weight_element_dtype="int3",
+    family="int", min_capability_sm=70,
+    autoround_config=lambda: _int_autoround(3, 32, 16),
+    quantize_dequantize=lambda w: _rtn_uniform_int(w, 3, 32),
+    activation_quantize_dequantize=lambda x: x,
+))
+
+# 2-bit and 1-bit formats (docs/gb10-lowbit-sparse-optimization.md §3) — for
+# extreme avg-bit reduction on huge models, the allocator assigns 1-2 bit to
+# the MOST ROBUST Linears only (KL-guarded), higher precision elsewhere.
+#
+# All three below are exportable_to_vllm=False (the coalesced p2_uint4 / bin1
+# serving kernels are NOT built yet — see §3/§4: clone the vllm_patches/mxfp3
+# stack) and min_capability_sm=121 (GB10 Blackwell sm_121a, the only target).
+# The packed codecs live in mx_formats.py (pack_p2_uint4 / pack_bin1); these
+# registrations carry the RTN reference + bit accounting for the allocator.
+
+# MXFP2_E1M1 — 2-bit MX-style minifloat (element = e1m1 no-zero grid
+# {+/-1, +/-1.5}), group_size 32 with a uint8 E8M0 power-of-two scale. Paired
+# with INT2_W2A16_g32 below EXACTLY as MXFP3_E2M0 is paired with INT3_W3A16_g32:
+# the minifloat is the hypothesised winner (octave-spanning element composes
+# with the E8M0 scale), the INT2 control is the uniform-integer baseline, and
+# the choice is settled by a measured group-32 RTN MSE sweep on the DGX (the
+# open 2-bit question in §3). effective_bits = 2 + 8/32 = 2.25 bpp.
+register_format(FormatSpec(
+    name="MXFP2_E1M1",
+    exportable_to_vllm=False,
+    weight_bits=2, group_size=32, scale_bits=8, scale_dtype_name="uint8_e8m0",
+    weight_element_dtype="e1m1_2bit", act_bits=None,
+    family="mx", min_capability_sm=121,
+    autoround_config=lambda: _mx_autoround(2, 32, 16, "e1m1_2bit"),
+    quantize_dequantize=_make_rtn("e1m1_2bit", 32, mx_scale=True),
+    activation_quantize_dequantize=lambda x: x,
+))
+# Research-only INT2 baseline for the 2-bit element study (group_size 32 to
+# match MXFP2_E1M1's scale granularity). Symmetric uniform-integer levels
+# {-2,-1,0,1} with a continuous fp16 max-abs scale — NOT the MX E8M0 grid.
+# Kept exportable_to_vllm=False: the quality-comparison control that will
+# justify (or overturn) the e1m1 minifloat element at 2-bit, settled by the
+# CPU/DGX MSE sweep. effective_bits = 2 + 16/32 = 2.5 bpp.
+register_format(FormatSpec(
+    name="INT2_W2A16_g32",
+    exportable_to_vllm=False,
+    weight_bits=2, group_size=32, scale_bits=16, scale_dtype_name="fp16",
+    weight_element_dtype="int2",
+    family="int", min_capability_sm=121,
+    autoround_config=lambda: _int_autoround(2, 32, 16),
+    quantize_dequantize=lambda w: _rtn_uniform_int(w, 2, 32),
+    activation_quantize_dequantize=lambda x: x,
+))
+# BIN1_W1A16_g32 — 1-bit binary (BitNet-b1 style), group_size 32. The two codes
+# are {-1, +1} (sign bit); the per-group scale IS the magnitude (optimal scale =
+# group mean|w|, see _rtn_binary). Packed 8 codes/byte via mx_formats.pack_bin1
+# with the bit 0 -> -1 / bit 1 -> +1 decode convention. The fp16 per-group scale
+# carries the magnitude, so effective_bits = 1 + 16/32 = 1.5 bpp.
+register_format(FormatSpec(
+    name="BIN1_W1A16_g32",
+    exportable_to_vllm=False,
+    weight_bits=1, group_size=32, scale_bits=16, scale_dtype_name="fp16",
+    weight_element_dtype="bin1",
+    family="int", min_capability_sm=121,
+    autoround_config=lambda: _int_autoround(1, 32, 16),
+    quantize_dequantize=lambda w: _rtn_binary(w, 32),
     activation_quantize_dequantize=lambda x: x,
 ))
 

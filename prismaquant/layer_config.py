@@ -31,6 +31,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
         bits = int(entry.get("bits", 0))
         if dt == "nv_fp" and bits == 4:
             return "NVFP4"
+        if dt == "mx_fp" and bits == 3:
+            return "MXFP3_E2M0"
         if dt == "mx_fp" and bits == 4:
             return "MXFP4"
         if dt == "mx_fp" and bits == 8:
@@ -65,6 +67,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
         value = entry.lower()
         if value in ("nvfp4", "fp4", "4"):
             return "NVFP4"
+        if value in ("mxfp3", "mxfp3_e2m0", "mx_fp3"):
+            return "MXFP3_E2M0"
         if value in ("mxfp4", "mx_fp4"):
             return "MXFP4"
         if value in ("mxfp8", "mxfp8_e4m3"):

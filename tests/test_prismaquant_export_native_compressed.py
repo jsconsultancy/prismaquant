@@ -3197,6 +3197,137 @@ class TestMxfp6Export(unittest.TestCase):
         self.assertIn("model.layers.0.mlp.gate_proj", qc["ignore"])
 
 
+class TestMxfp6P6Uint4Export(unittest.TestCase):
+    """Pinning tests for the MXFP6 p6_uint4 coalesced export path.
+
+    The p6_uint4 layout (5 fp6 codes / uint32 word, non-straddling) reuses the
+    exact quark fp6 RTN codec — only the packing differs — so the stored values
+    must be bit-identical to the quark path for the same logical weights, while
+    the byte layout is the coalesced one the served Triton kernels consume.
+    GPU GEMM correctness + the TPS gate remain pending the DGX (CPU-only here).
+    """
+
+    _PAIRS = {
+        "MXFP6_E3M2_P6UINT4": ("MXFP6_E3M2", "fp6_e3m2"),
+        "MXFP6_E2M3_P6UINT4": ("MXFP6_E2M3", "fp6_e2m3"),
+    }
+
+    def test_p6uint4_pack_roundtrips_to_codes(self):
+        # pack_fp6_uint4 -> unpack_fp6_uint4 is identity on raw codes, incl.
+        # K NOT divisible by 5 (the final word is zero-padded).
+        from prismaquant.mx_formats import pack_fp6_uint4, unpack_fp6_uint4
+        torch.manual_seed(70)
+        for k in (5, 1, 4, 32, 96, 97, 160):
+            codes = torch.randint(0, 64, (6, k), dtype=torch.uint8)
+            packed = pack_fp6_uint4(codes)
+            self.assertEqual(tuple(packed.shape), (6, ((k + 4) // 5) * 4))
+            back = unpack_fp6_uint4(packed, k)
+            self.assertTrue(torch.equal(back, codes), f"k={k}")
+
+    def test_p6uint4_values_match_quark_path_maxdiff_zero(self):
+        # The export authority check: p6_uint4 reconstructs the SAME values as
+        # the quark layout for the same weights (same codes + same E8M0 scale),
+        # across both fp6 variants and K not divisible by 5.
+        torch.manual_seed(71)
+        for p6_fmt, (quark_fmt, _variant) in self._PAIRS.items():
+            for cols in (32, 96, 160):
+                with self.subTest(fmt=p6_fmt, cols=cols):
+                    W = torch.randn(8, cols) * 2.0
+                    wq, sq = quantize_dequantize_mxfp6(W, quark_fmt)
+                    wp, sp = enc.quantize_dequantize_mxfp6_p6uint4(W, p6_fmt)
+                    # E8M0 scales are identical (same codec).
+                    self.assertTrue(torch.equal(sq, sp))
+                    # p6_uint4 packed shape is ceil(cols/5)*4 bytes.
+                    n_words = (cols + 4) // 5
+                    self.assertEqual(tuple(wp.shape), (8, n_words * 4))
+                    self.assertEqual(tuple(sp.shape), (8, cols // 32))
+                    dq = enc._mxfp6_dequantize_2d(wq, sq, quark_fmt)
+                    dp = enc._mxfp6_p6uint4_dequantize_2d(wp, sp, p6_fmt, cols)
+                    self.assertEqual(
+                        float((dq - dp).abs().max()), 0.0,
+                        f"{p6_fmt} cols={cols} value mismatch vs quark",
+                    )
+
+    def test_p6uint4_variants_disagree_on_bytes(self):
+        # The two fp6 element variants encode to different p6_uint4 bytes.
+        torch.manual_seed(72)
+        W = torch.randn(8, 64) * 2.0
+        w3, _ = enc.quantize_dequantize_mxfp6_p6uint4(W, "MXFP6_E3M2_P6UINT4")
+        w2, _ = enc.quantize_dequantize_mxfp6_p6uint4(W, "MXFP6_E2M3_P6UINT4")
+        self.assertFalse(torch.equal(w3, w2))
+
+    def test_p6uint4_quantize_2d_and_3d_packed(self):
+        # _quantize_2d / _quantize_3d_packed route the p6_uint4 format keys to
+        # the coalesced packer; per-expert independence holds.
+        W = torch.randn(8, 96)
+        out = _quantize_2d(W, "MXFP6_E3M2_P6UINT4")
+        self.assertEqual(set(out), {"weight_packed", "weight_scale"})
+        n_words = (96 + 4) // 5
+        self.assertEqual(tuple(out["weight_packed"].shape), (8, n_words * 4))
+        self.assertEqual(tuple(out["weight_scale"].shape), (8, 3))
+        E = torch.randn(3, 8, 96)
+        out3 = _quantize_3d_packed(E, "MXFP6_E2M3_P6UINT4")
+        self.assertEqual(set(out3), {"weight_packed", "weight_scale"})
+        self.assertEqual(tuple(out3["weight_packed"].shape), (3, 8, n_words * 4))
+        self.assertEqual(tuple(out3["weight_scale"].shape), (3, 8, 3))
+        single = enc.quantize_dequantize_mxfp6_p6uint4(E[0], "MXFP6_E2M3_P6UINT4")
+        self.assertTrue(torch.equal(out3["weight_packed"][0], single[0]))
+        self.assertTrue(torch.equal(out3["weight_scale"][0], single[1]))
+
+    def test_p6uint4_production_cache_defers_to_source_recompute(self):
+        # Shares the quark codec, so RTN is equally non-idempotent: the
+        # cached-render repack must DEFER (None) for the p6_uint4 formats too.
+        first = torch.zeros(1, 32)
+        first[0, 0] = 27.0
+        first[0, 1] = 0.09
+
+        class _FakeCache:
+            levers = {}
+
+            def resolve_key(self, name, fmt):
+                return (name, fmt)
+
+            def get(self, name, fmt):
+                return first
+
+        prev = enc._PRODUCTION_WEIGHT_CACHE
+        try:
+            enc._PRODUCTION_WEIGHT_CACHE = _FakeCache()
+            self.assertIsNone(
+                enc._pack_production_cached_2d("model.x", "MXFP6_E3M2_P6UINT4"))
+            self.assertIsNone(
+                enc._pack_production_cached_2d("model.x", "MXFP6_E2M3_P6UINT4"))
+        finally:
+            enc._PRODUCTION_WEIGHT_CACHE = prev
+
+    def test_p6uint4_scheme_dicts_parse_with_compressed_tensors(self):
+        from compressed_tensors.quantization import QuantizationArgs
+        seen_formats = set()
+        for fmt in ("MXFP6_E3M2_P6UINT4", "MXFP6_E2M3_P6UINT4"):
+            with self.subTest(fmt=fmt):
+                scheme = enc.FORMAT_SCHEME[fmt]
+                seen_formats.add(scheme["format"])
+                self.assertNotIn("input_activations", scheme)
+                args = QuantizationArgs.model_validate(scheme["weights"])
+                self.assertEqual(args.num_bits, 6)
+                self.assertEqual(
+                    str(getattr(args.type, "value", args.type)), "float")
+                self.assertEqual(args.group_size, 32)
+                self.assertTrue(args.symmetric)
+                self.assertEqual(args.scale_dtype, torch.uint8)
+        # Distinct p6uint4 format strings per variant; the predicate is still
+        # num_bits=6, so the format string carries variant + layout.
+        self.assertEqual(len(seen_formats), 2)
+        for f in seen_formats:
+            self.assertTrue(f.startswith("mxfp6-"), f)
+            self.assertTrue(f.endswith("-p6uint4-pack-quantized"), f)
+        # The p6uint4 format strings differ from the quark ones.
+        self.assertNotEqual(
+            enc.FORMAT_SCHEME["MXFP6_E3M2"]["format"],
+            enc.FORMAT_SCHEME["MXFP6_E3M2_P6UINT4"]["format"],
+        )
+
+
 # Golden bytes generated on the DGX (2026-06-12) by
 # /home/jason/dq-runs/mxfp6/verify_quark_reference.py: the exporter's packed
 # bytes and E8M0 scales were byte-identical to amd-quark 0.11.2's verbatim

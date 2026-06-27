@@ -178,8 +178,10 @@ def test_moe_method_source_pins_codes8_default_and_knob():
     assert '_TIER2_COMPACT_ENV = "PRISMAQUANT_MXFP6_TIER2_COMPACT"' in src
     assert 'os.environ.get(_TIER2_COMPACT_ENV, "0") != "1"' in src
     assert "repack_fp6_to_codes" in src
-    # codes8 and Tier-3 are non-overlapping modes (no double residency).
-    assert "not self.tier3 and _tier2_codes8()" in src
+    # codes8 / Tier-3 / p6_uint4 are non-overlapping modes (no double
+    # residency). p6_uint4 is already coalesced so it bypasses the quark-only
+    # codes8 repack.
+    assert "not self.tier3 and not p6uint4 and _tier2_codes8()" in src
 
 
 def test_bytegather_covers_full_code_and_scale_space():
@@ -377,3 +379,213 @@ def test_patch_dequant_matches_exporter_for_packed_experts_3d():
             _mxfp6_dequantize_2d(wp[e], ws[e], fmt) for e in range(E_)
         ])
         assert torch.equal(served, per_expert), fmt
+
+
+# ===========================================================================
+# p6_uint4 coalesced layout (the MXFP6 perf fix). CPU-only here: the pure-torch
+# twin (dequant_mxfp6_p6uint4) and the export codec are pinned bit-exactly; the
+# GPU Triton GEMM correctness, the AGENTS.md rule-4 TPS gate on target shapes,
+# and the eugr-mxfp6 image rebuild remain pending the DGX.
+# ===========================================================================
+def _pack_p6uint4(codes: torch.Tensor) -> torch.Tensor:
+    """p6_uint4 reference packer: 5 fp6 codes -> 1 little-endian uint32 word.
+
+    Independent of mx_formats (this test owns the layout contract): code j of
+    word w sits in bits [6j, 6j+6); the final word is zero-padded. Returns
+    uint8 [..., ceil(K/5)*4].
+    """
+    k = int(codes.shape[-1])
+    lead = codes.shape[:-1]
+    n_words = (k + 4) // 5
+    c = codes.to(torch.int64).reshape(-1, k) & 0x3F
+    if n_words * 5 != k:
+        pad = torch.zeros((c.shape[0], n_words * 5 - k), dtype=torch.int64)
+        c = torch.cat((c, pad), dim=1)
+    c = c.reshape(c.shape[0], n_words, 5)
+    shifts = 6 * torch.arange(5, dtype=torch.int64)
+    words = (c << shifts).sum(dim=-1)
+    out = torch.stack(
+        (words & 0xFF, (words >> 8) & 0xFF, (words >> 16) & 0xFF,
+         (words >> 24) & 0xFF), dim=-1
+    ).to(torch.uint8)
+    return out.reshape(*lead, n_words * 4)
+
+
+def test_p6uint4_unpack_roundtrips_codes():
+    # The serving unpack helper inverts the p6_uint4 layout for any K
+    # (including K not divisible by 5 -> the final word is zero-padded).
+    mod = _load_patch_module()
+    torch.manual_seed(60)
+    for k in (5, 1, 4, 32, 96, 97, 160):
+        codes = torch.randint(0, 64, (6, k), dtype=torch.uint8)
+        packed = _pack_p6uint4(codes)
+        assert tuple(packed.shape) == (6, ((k + 4) // 5) * 4)
+        back = mod.unpack_fp6_p6uint4_codes(packed, k)
+        assert back.dtype == torch.uint8
+        assert torch.equal(back, codes), f"k={k}"
+
+
+def test_p6uint4_dequant_matches_quark_twin_on_same_codes():
+    # dequant_mxfp6_p6uint4 is the COALESCED twin of dequant_mxfp6_bytegather:
+    # on the SAME fp6 codes + E8M0 scales, the two layouts must reconstruct
+    # bit-identical weights (it is the same fp6 decode, only the unpack
+    # differs). Covers both variants, K not divisible by 5, fp32 + bf16 serve.
+    mod = _load_patch_module()
+    torch.manual_seed(61)
+    for variant in _VARIANT.values():
+        for k in (32, 96, 160):
+            rows = 6
+            codes = torch.randint(0, 64, (rows, k), dtype=torch.uint8)
+            ws = torch.randint(100, 140, (rows, k // 32), dtype=torch.uint8)
+            quark_bytes = _pack_codes(codes)        # 4 codes / 3 bytes
+            p6_bytes = _pack_p6uint4(codes)         # 5 codes / uint32
+            for dtype in (torch.float32, torch.bfloat16):
+                quark = mod.dequant_mxfp6(quark_bytes, ws, variant, dtype)
+                p6 = mod.dequant_mxfp6_p6uint4(p6_bytes, ws, variant, dtype, k)
+                assert torch.equal(quark, p6), (variant, k, dtype)
+
+
+def test_p6uint4_dequant_matches_exporter_p6uint4_bytes():
+    # End-to-end: the exporter's p6_uint4 bytes dequant through the served twin
+    # exactly as the exporter's own consumer-reference dequant does.
+    from prismaquant.export_native_compressed import (
+        _mxfp6_p6uint4_dequantize_2d,
+        quantize_dequantize_mxfp6_p6uint4,
+    )
+    mod = _load_patch_module()
+    torch.manual_seed(62)
+    pairs = {"MXFP6_E3M2_P6UINT4": "fp6_e3m2", "MXFP6_E2M3_P6UINT4": "fp6_e2m3"}
+    W = torch.randn(8, 160) * 2.0
+    for fmt, variant in pairs.items():
+        wp, ws = quantize_dequantize_mxfp6_p6uint4(W, fmt)
+        for dtype in (torch.float32, torch.bfloat16):
+            served = mod.dequant_mxfp6_p6uint4(wp, ws, variant, dtype, 160)
+            expected = _mxfp6_p6uint4_dequantize_2d(wp, ws, fmt, 160).to(dtype)
+            assert torch.equal(served, expected), (fmt, dtype)
+
+
+def test_p6uint4_dequant_validates_inputs():
+    mod = _load_patch_module()
+    torch.manual_seed(63)
+    codes = torch.randint(0, 64, (2, 64), dtype=torch.uint8)
+    wp = _pack_p6uint4(codes)
+    ws = torch.randint(110, 130, (2, 64 // 32), dtype=torch.uint8)
+    with pytest.raises(ValueError):
+        mod.dequant_mxfp6_p6uint4(wp.to(torch.int32), ws, "fp6_e3m2",
+                                  torch.float32, 64)
+    with pytest.raises(ValueError):
+        mod.dequant_mxfp6_p6uint4(wp, ws.to(torch.float32), "fp6_e3m2",
+                                  torch.float32, 64)
+    with pytest.raises(ValueError):
+        mod.dequant_mxfp6_p6uint4(wp, ws[:, :1], "fp6_e3m2", torch.float32, 64)
+    with pytest.raises(ValueError):
+        mod.dequant_mxfp6_p6uint4(wp, ws, "fp6_e4m1", torch.float32, 64)
+    with pytest.raises(ValueError):
+        # wrong packed last-dim for the declared k
+        mod.dequant_mxfp6_p6uint4(wp[:, :-4], ws, "fp6_e3m2", torch.float32, 64)
+
+
+def test_p6uint4_dequant_full_code_and_scale_space():
+    # Adversarial: every fp6 code at every sub-position within the uint32 word
+    # (codes[k] = (k + k//5) mod 64 hits all (code, k%5) pairs over K=320 since
+    # 6 is invertible mod 64), across the practical E8M0 range. The coalesced
+    # twin must match the quark byte-gather everywhere. sb=255 (inf) excluded
+    # (0*inf=NaN) as in the byte-gather coverage test.
+    mod = _load_patch_module()
+    k = 320
+    kk = torch.arange(k)
+    codes = ((kk + torch.div(kk, 5, rounding_mode="floor")) % 64).unsqueeze(0)
+    codes = codes.to(torch.uint8)
+    p6_bytes = _pack_p6uint4(codes)
+    assert torch.equal(
+        mod.unpack_fp6_p6uint4_codes(p6_bytes, k).to(torch.int32),
+        codes.to(torch.int32),
+    )
+    quark_bytes = _pack_codes(codes)
+    for scale_byte in (0, 1, 64, 127, 200, 254):
+        ws = torch.full((1, k // 32), scale_byte, dtype=torch.uint8)
+        for variant in _VARIANT.values():
+            quark = mod.dequant_mxfp6(quark_bytes, ws, variant, torch.float32)
+            p6 = mod.dequant_mxfp6_p6uint4(p6_bytes, ws, variant,
+                                           torch.float32, k)
+            assert torch.equal(quark, p6), (variant, scale_byte)
+
+
+def test_dense_scheme_source_pins_p6uint4_path():
+    # Dense W6A16 finally gets a real packed path: the p6_uint4 layout routes
+    # to the coalesced Linear kernel (no codes8 widening). Tier-1 fallback for
+    # p6_uint4 uses the coalesced dequant. quark path stays intact.
+    src = (_PATCH_FILE.parent / "compressed_tensors_w6a16_mxfp6.py").read_text(
+        encoding="utf-8"
+    )
+    assert "p6uint4" in src
+    assert "fused_mxfp6_linear_p6uint4" in src
+    assert "dequant_mxfp6_p6uint4" in src
+    # p6_uint4 never widens to codes8 (already coalesced)
+    assert "not p6uint4" in src
+    # quark/codes8 path preserved
+    assert "fused_mxfp6_linear(" in src
+    assert "repack_fp6_to_codes" in src
+
+
+def test_dense_linear_kernel_module_pins_p6uint4_kernel():
+    src = (_PATCH_FILE.parent / "mxfp6_linear_triton.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def mxfp6_linear_kernel_p6uint4" in src
+    assert "def fused_mxfp6_linear_p6uint4" in src
+    # coalesced uint32-word load (not the byte gather)
+    assert "weight.view(torch.int32)" in src
+    assert "_P6_CODES_PER_WORD" in src
+    compile(src, "mxfp6_linear_triton.py", "exec")
+
+
+def test_moe_kernel_module_pins_p6uint4_kernel():
+    src = (_PATCH_FILE.parent / "mxfp6_fused_moe_triton.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def fused_moe_kernel_mxfp6_p6uint4" in src
+    assert "def fused_experts_mxfp6_p6uint4" in src
+    assert "B_packed.view(torch.int32)" in src
+    # the quark byte-gather kernel is kept as the documented fallback
+    assert "def fused_moe_kernel_mxfp6(" in src
+    compile(src, "mxfp6_fused_moe_triton.py", "exec")
+
+
+def test_moe_method_source_pins_p6uint4_routing():
+    src = (_PATCH_FILE.parent / "compressed_tensors_moe_w6a16_mxfp6.py").read_text(
+        encoding="utf-8"
+    )
+    assert "p6uint4" in src
+    assert "fused_experts_mxfp6_p6uint4" in src
+    assert "dequant_mxfp6_p6uint4" in src
+    # p6_uint4 is incompatible with Tier-3 (CUTLASS reads quark bytes) and
+    # never widens to codes8.
+    assert "p6uint4 and self.tier3" in src
+    assert "not p6uint4" in src
+
+
+def test_install_dispatch_recognizes_p6uint4_format_strings():
+    # The overlay's dispatch inserts must route the p6_uint4 format strings to
+    # the coalesced schemes while keeping the quark format strings working.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "mxfp6_install_p6", _PATCH_FILE.parent / "install.py"
+    )
+    install = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(install)
+    for blob in (install.DISPATCH_INSERT, install.MOE_DISPATCH_INSERT):
+        assert "mxfp6-e3m2-p6uint4-pack-quantized" in blob
+        assert "mxfp6-e2m3-p6uint4-pack-quantized" in blob
+        # the p6_uint4 branches set the coalesced layout (dense: p6uint4=True
+        # kwarg; MoE: variant, p6uint4 = ..., True tuple assignment)
+        assert "p6uint4" in blob and "True" in blob
+        # quark format strings still recognized
+        assert "mxfp6-e3m2-pack-quantized" in blob
+        assert "mxfp6-e2m3-pack-quantized" in blob
+    # dense branch threads the kwarg; MoE branch threads it positionally
+    assert "p6uint4=True" in install.DISPATCH_INSERT
+    assert "p6uint4=p6uint4" in install.MOE_DISPATCH_INSERT
+    # _is_mxfp6 predicate (num_bits=6) unchanged — it covers both layouts
+    assert "num_bits == 6" in install.PREDICATE_INSERT

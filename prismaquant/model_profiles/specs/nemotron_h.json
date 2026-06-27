@@ -1,0 +1,54 @@
+{
+  "schema": "prismaquant.model_structure.v1",
+  "id": "nemotron_h",
+  "default_serving_profile": "vllm_packed_moe",
+  "runtime_requirements": {
+    "fast_kernel_packages": [
+      {
+        "module": "causal_conv1d",
+        "package": "causal-conv1d (Dao-AILab/causal-conv1d)"
+      },
+      {
+        "module": "mamba_ssm",
+        "package": "mamba-ssm (state-spaces/mamba)"
+      }
+    ]
+  },
+  "match": {
+    "model_type": ["nemotron_h", "nemotron-h"],
+    "architectures": ["NemotronH*"]
+  },
+  "staging": {
+    "text_only_strip_keys": [],
+    "promote_inner_model_type": false
+  },
+  "naming": {
+    "live_to_recipe": [],
+    "recipe_to_source": [],
+    "recipe_to_vllm": []
+  },
+  "fused_groups": [
+    {
+      "target": "self_attn.qkv_proj",
+      "members": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]
+    }
+  ],
+  "moe": {
+    "per_expert_regex": "re:^model[.]layers[.][0-9]+[.]mixer[.]experts[.][0-9]+[.](up|down)_proj$"
+  },
+  "pinned_names": [
+    "lm_head",
+    "backbone.embeddings",
+    "model.embed_tokens",
+    "backbone.norm_f",
+    "model.norm_f",
+    "norm",
+    "mixer.norm",
+    "mixer.conv1d",
+    "mixer.A_log",
+    "mixer.A",
+    "mixer.D",
+    "mixer.dt_bias",
+    "mixer.gate"
+  ]
+}

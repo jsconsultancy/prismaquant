@@ -22,9 +22,9 @@
       "when": {
         "regex": "(^|[.])(?:mlp[.]|moe[.])?experts([.]|$)"
       },
-      "allow_formats": ["NVFP4", "MXFP4", "MXFP8_E4M3", "FP8_E4M3", "BF16", "MXFP6_E3M2", "MXFP6_E2M3"],
+      "allow_formats": ["NVFP4", "MXFP4", "MXFP8_E4M3", "FP8_E4M3", "BF16", "MXFP6_E3M2", "MXFP6_E2M3", "MXFP3_E2M0"],
       "reason": "profile_mismatch",
-      "detail": "vllm_packed_moe expert set + MXFP6 via the fork's CompressedTensorsW6A16Mxfp6MoEMethod (load-time dequant; derived image only)"
+      "detail": "vllm_packed_moe expert set + MXFP6/MXFP3 via the fork's CompressedTensors Mxfp6/Mxfp3 MoE methods (MXFP6 load-time dequant; MXFP3 p3_uint4 Triton scheme; derived image only)"
     },
     {
       "id": "dense_formats_without_vllm_fast_path",

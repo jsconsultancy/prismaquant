@@ -42,11 +42,18 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_dequant import (  # noqa: E501
     FP6_VARIANTS,
     OCP_MX_BLOCK_SIZE,
+    P6_BYTES_PER_WORD,
+    P6_CODES_PER_WORD,
     dequant_mxfp6,
+    dequant_mxfp6_p6uint4,
 )
 from vllm.model_executor.utils import set_weight_attrs
 
 __all__ = ["CompressedTensorsW6A16Mxfp6MoEMethod"]
+
+
+def _p6uint4_bytes_for_k(k: int) -> int:
+    return ((k + P6_CODES_PER_WORD - 1) // P6_CODES_PER_WORD) * P6_BYTES_PER_WORD
 
 _TIER2_ENV = "PRISMAQUANT_MXFP6_TIER2"
 _TIER3_ENV = "PRISMAQUANT_MXFP6_TIER3"
@@ -73,7 +80,7 @@ def _tier3_enabled() -> bool:
 class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
     """MXFP6 packed experts: Tier-1 load-time dequant or Tier-2 packed serve."""
 
-    def __init__(self, moe: FusedMoEConfig, variant: str):
+    def __init__(self, moe: FusedMoEConfig, variant: str, p6uint4: bool = False):
         if variant not in FP6_VARIANTS:
             raise ValueError(
                 f"unsupported MXFP6 element variant {variant!r}; expected "
@@ -81,10 +88,25 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
             )
         super().__init__(moe)
         self.variant = variant
+        # p6_uint4: the COALESCED packed layout (5 codes / uint32 word,
+        # non-straddling). This is the preferred Tier-2 layout — it is 6.4 bpp
+        # AND coalesced, so it never needs the codes8 widening that the quark
+        # layout requires for a coalesced read. The quark layout stays the
+        # Tier-1 quality path + the Tier-3 (CUTLASS reads quark bytes) path.
+        self.p6uint4 = p6uint4
         # Tier-3 (native W6A8 grouped GEMM) keeps Tier-2 as the small-batch
         # path, so enabling Tier-3 implies the Tier-2 wiring.
         self.tier3 = _tier3_enabled()
         self.tier2 = _tier2_enabled() or self.tier3
+        if p6uint4 and self.tier3:
+            # Tier-3's CUTLASS grouped GEMM consumes the quark Pack_fp6 subbyte
+            # layout, not p6_uint4. Pick one packed representation per artifact.
+            raise ValueError(
+                "MXFP6 p6_uint4 layout is incompatible with Tier-3 (the "
+                "CUTLASS path reads quark Pack_fp6 bytes); export the "
+                "quark-layout artifact for Tier-3 or unset "
+                f"{_TIER3_ENV}"
+            )
         # Tier-2 B-operand layout: codes8 (one byte/code, coalesced load,
         # 1.4-1.84x faster kernel) unless the compact gather is forced.
         # codes8 and Tier-3 are NON-OVERLAPPING serving modes: codes8 is the
@@ -93,7 +115,11 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
         # Tier-2 decode uses the compact gather). Keeping both representations
         # resident would ~double the fp6 footprint, so codes8 is disabled
         # whenever Tier-3 is on — pick the mode that fits the workload.
-        self.codes8 = self.tier2 and not self.tier3 and _tier2_codes8()
+        # codes8 is a QUARK-layout fast-load trick; p6_uint4 is already
+        # coalesced, so codes8 never applies there.
+        self.codes8 = (
+            self.tier2 and not self.tier3 and not p6uint4 and _tier2_codes8()
+        )
         # Below this token count the Tier-2 Triton path wins: the grouped
         # GEMM pads every active expert to 128 rows, so with E=256/top_k=8
         # the padding swamps real work until ~64 real rows per expert
@@ -142,13 +168,25 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
             )
         layer.num_experts = num_experts
         layer.params_dtype = params_dtype
+        # Logical reduction dims for the two GEMMs (needed to drop the
+        # p6_uint4 final-word padding at dequant time, and as the kernel's
+        # logical K).
+        layer.mxfp6_w13_k = hidden_size
+        layer.mxfp6_w2_k = intermediate_size_per_partition
         w13_num_shards = 2 if self.moe.is_act_and_mul else 1
+
+        if self.p6uint4:
+            w13_packed_cols = _p6uint4_bytes_for_k(hidden_size)
+            w2_packed_cols = _p6uint4_bytes_for_k(intermediate_size_per_partition)
+        else:
+            w13_packed_cols = hidden_size * 3 // 4
+            w2_packed_cols = intermediate_size_per_partition * 3 // 4
 
         w13_weight_packed = torch.nn.Parameter(
             torch.empty(
                 num_experts,
                 w13_num_shards * intermediate_size_per_partition,
-                hidden_size * 3 // 4,
+                w13_packed_cols,
                 dtype=torch.uint8,
             ),
             requires_grad=False,
@@ -160,7 +198,7 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
             torch.empty(
                 num_experts,
                 hidden_size,
-                intermediate_size_per_partition * 3 // 4,
+                w2_packed_cols,
                 dtype=torch.uint8,
             ),
             requires_grad=False,
@@ -262,18 +300,34 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
                 )
             return
 
-        w13 = dequant_mxfp6(
-            layer.w13_weight_packed.data,
-            layer.w13_weight_scale.data,
-            self.variant,
-            layer.params_dtype,
-        )
-        w2 = dequant_mxfp6(
-            layer.w2_weight_packed.data,
-            layer.w2_weight_scale.data,
-            self.variant,
-            layer.params_dtype,
-        )
+        if self.p6uint4:
+            w13 = dequant_mxfp6_p6uint4(
+                layer.w13_weight_packed.data,
+                layer.w13_weight_scale.data,
+                self.variant,
+                layer.params_dtype,
+                k=layer.mxfp6_w13_k,
+            )
+            w2 = dequant_mxfp6_p6uint4(
+                layer.w2_weight_packed.data,
+                layer.w2_weight_scale.data,
+                self.variant,
+                layer.params_dtype,
+                k=layer.mxfp6_w2_k,
+            )
+        else:
+            w13 = dequant_mxfp6(
+                layer.w13_weight_packed.data,
+                layer.w13_weight_scale.data,
+                self.variant,
+                layer.params_dtype,
+            )
+            w2 = dequant_mxfp6(
+                layer.w2_weight_packed.data,
+                layer.w2_weight_scale.data,
+                self.variant,
+                layer.params_dtype,
+            )
         del layer.w13_weight_packed
         del layer.w13_weight_scale
         del layer.w2_weight_packed
@@ -373,6 +427,29 @@ class CompressedTensorsW6A16Mxfp6MoEMethod(UnquantizedFusedMoEMethod):
                     ),
                 )
             # Non-silu activations fall through to the Tier-2 kernel.
+
+        if self.p6uint4:
+            # Coalesced packed path: experts stay in the p6_uint4 layout, the
+            # kernel reads uint32 words and unpacks 5 fp6 codes inline. 6.4 bpp
+            # AND coalesced — the actual MXFP6 perf fix for MoE experts.
+            from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+                fused_experts_mxfp6_p6uint4,
+            )
+
+            return fused_experts_mxfp6_p6uint4(
+                x,
+                layer.w13_weight_packed,
+                layer.w2_weight_packed,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                variant=self.variant,
+                activation=layer.activation,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                global_num_experts=layer.global_num_experts,
+                expert_map=layer.expert_map,
+            )
 
         from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
             fused_experts_mxfp6,
