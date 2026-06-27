@@ -692,7 +692,15 @@ register_format(FormatSpec(
 # optimization.md).
 register_format(FormatSpec(
     name="NVFP4_2of4",
-    exportable_to_vllm=False,
+    # GPU-validated on GB10 sm_121a (M2 roundtrip relL2 1.6e-3 vs dense-NVFP4
+    # of the same 2:4-pruned weight). Export emits the CUTLASS-compressed
+    # (weight_a_comp, weight_e, weight_sfa) on-disk artifacts via
+    # export_native_compressed.py; served by the W4A4-2of4 sparse block-scaled
+    # GEMM in the fork-derived image dgx-vllm-eugr-nvfp4-2of4 (vllm_patches/
+    # nvfp4_2of4). Research serving bridge (derived image), not a production
+    # default; the allocator KL-guards 50% structured pruning to the least-
+    # sensitive Linears.
+    exportable_to_vllm=True,
     weight_bits=4, group_size=16, scale_bits=8, scale_dtype_name="fp8_e4m3",
     weight_element_dtype="fp4_e2m1",
     sparsity_keep=0.5, meta_bits_per_param=1.0,

@@ -3905,6 +3905,75 @@ def _compute_nvfp4_joint_global(
 # ---------------------------------------------------------------------------
 # Quantization pipeline
 # ---------------------------------------------------------------------------
+
+# [nvfp4-2of4-export] NVFP4 2:4-structured-sparse on-disk export helper.
+def quantize_dequantize_nvfp4_2of4(
+    weight: torch.Tensor, group_size: int = 16,
+) -> dict[str, torch.Tensor]:
+    """Export a dense Linear weight to the W4A4-2of4 (NVFP4 2:4-sparse) on-disk
+    artifacts in the CUTLASS Sm120 sparse layout.
+
+    Pipeline (M2): W:[N_out, K_in] bf16 -> per-group 2:4 magnitude prune ->
+    NVFP4 RTN on survivors (codes + ue4m3 SFA) -> CUTLASS StructuredSparseCompressor
+    -> (A_comp, E). Mirrors `vllm_patches/nvfp4_2of4/export_nvfp4_2of4.py`.
+
+    On-disk schema (consumed by CompressedTensorsW4A4Sparse2of4Nvfp4):
+      - weight_a_comp : uint8 [A_comp_bytes]  packed fp4 survivors (fill_layoutA)
+      - weight_e      : uint8 [E_bytes]       2:4 metadata        (fill_layoutE)
+      - weight_sfa    : uint8 [SFA_numel]     ue4m3 per-16 scales, Sm1xx swizzle
+
+    Requires the `prismaquant_nvfp4_2of4` CUDA extension (GB10 sm_121a) and a CUDA
+    weight tensor; the CUTLASS compressor + SF swizzle have no CPU fallback. The
+    returned tensors stay on the weight's device; the caller `.cpu()`s them.
+
+    `group_size` must be 16 (NVFP4 SF vec). It is accepted for signature parity
+    with the other exporters and validated here.
+    """
+    try:
+        import prismaquant_nvfp4_2of4 as _ext
+    except Exception as exc:  # pragma: no cover - only importable on the built env
+        raise RuntimeError(
+            "NVFP4_2of4 export needs the prismaquant_nvfp4_2of4 CUDA extension; "
+            "build it with vllm_patches/nvfp4_2of4/setup_nvfp4_2of4.py on the GB10 "
+            "(sm_121a). Underlying import error: " + repr(exc)
+        ) from exc
+
+    if weight.dim() != 2:
+        raise ValueError(f"NVFP4_2of4 export expects a 2D weight; got {tuple(weight.shape)}")
+    if not weight.is_cuda:
+        raise RuntimeError(
+            "NVFP4_2of4 export requires a CUDA weight (CUTLASS compressor + SF "
+            "swizzle are GPU-only); got a CPU tensor. Export on the GB10."
+        )
+
+    # `group_size` is the registry's logical NVFP4 element group (16). The SF
+    # PACKING granularity is set by the built ext (`sf_vec_size()`), which is the
+    # value the on-disk SFA / GEMM swizzle and the K-divisibility constraint
+    # actually depend on. They can differ; gate K on the ext's SF vec.
+    sf_vec = int(_ext.sf_vec_size())
+    N, K = int(weight.shape[0]), int(weight.shape[1])
+    if K % sf_vec != 0:
+        raise ValueError(
+            f"NVFP4_2of4 needs K % {sf_vec} == 0 (ext SF vec); got K={K}"
+        )
+
+    W = weight.to(torch.bfloat16).contiguous()
+
+    # A-side (weight) quant: prune 2:4 along K + NVFP4 codes + swizzled SFA. The
+    # `mn_other` (token/N) arg does not affect the A-side SFA footprint
+    # (sf_buffer_numel(rows=N_out, K)); 128 is the same aligned placeholder the
+    # scheme's layout_dims_2of4(N, 128, K) call uses.
+    A_codes, SFA = _ext.quantize_nvfp4(W, 128, True, True)  # is_a=True, prune=True
+    # CUTLASS StructuredSparseCompressor: dense 2:4-masked NVFP4 A -> (A_comp, E).
+    A_comp, E = _ext.compress_2of4(A_codes.contiguous(), N, K)
+
+    return {
+        "weight_a_comp": A_comp.contiguous(),
+        "weight_e": E.contiguous(),
+        "weight_sfa": SFA.contiguous(),
+    }
+
+
 def _quantize_2d(
     weight: torch.Tensor, fmt: str,
     nvfp4_global_real_override: torch.Tensor | None = None,
@@ -4399,6 +4468,13 @@ def _quantize_2d(
             weight.to(torch.float32), fmt, group_size=32,
         )
         return {"weight_packed": wp, "weight_scale": ws}
+    if fmt == "NVFP4_2OF4":  # [nvfp4-2of4-export]
+        # NVFP4 2:4-structured-sparse (GB10 sm_121a). Emits the CUTLASS-compressed
+        # on-disk triple (weight_a_comp, weight_e, weight_sfa); served by the
+        # W4A4-2of4 sparse block-scaled GEMM (vllm_patches/nvfp4_2of4). RTN only:
+        # the renderer-side codec (sparse_nvfp4.nvfp4_2of4_qdq) is the MSE contract;
+        # no GPTQ/scale-sweep levers are wired for the sparse path yet.
+        return quantize_dequantize_nvfp4_2of4(weight, group_size=16)
     if fmt == "BF16":
         return {"weight": weight.to(torch.bfloat16)}
     raise ValueError(f"unsupported format: {fmt}")
@@ -6099,6 +6175,31 @@ NVFP4_SCHEME = {
         "zp_dtype": "torch.float8_e4m3fn",
     },
 }
+
+# [nvfp4-2of4-export] W4A4 NVFP4 2:4-structured-sparse serving scheme. Same NVFP4
+# QuantizationArgs as the dense path (tensor_group, fp4, group 16, fp8 scales) so
+# compressed-tensors parses it; the distinct `format` string "nvfp4-2of4-sparse"
+# routes the served Linear to CompressedTensorsW4A4Sparse2of4Nvfp4 (the GB10
+# sparse GEMM) instead of the dense CompressedTensorsW4A4Fp4. The on-disk tensors
+# are weight_a_comp / weight_e / weight_sfa (CUTLASS sparse layout), not
+# weight_packed/weight_scale.
+NVFP4_2OF4_SCHEME = {
+    "format": "nvfp4-2of4-sparse",
+    "weights": {
+        "num_bits": 4, "type": "float", "strategy": "tensor_group",
+        "group_size": 16, "symmetric": True, "dynamic": False,
+        "scale_dtype": "torch.float8_e4m3fn",
+        "zp_dtype": "torch.float8_e4m3fn",
+        "observer": "memoryless_minmax",
+    },
+    "input_activations": {
+        "num_bits": 4, "type": "float", "strategy": "tensor_group",
+        "group_size": 16, "symmetric": True,
+        "dynamic": "local", "observer": "static_minmax",
+        "scale_dtype": "torch.float8_e4m3fn",
+        "zp_dtype": "torch.float8_e4m3fn",
+    },
+}
 MXFP8_SCHEME = {
     "format": "mxfp8-quantized",
     "weights": {
@@ -6381,6 +6482,7 @@ FORMAT_SCHEME = {
     "MXFP6_E3M2_P6UINT4": MXFP6_E3M2_P6UINT4_SCHEME,
     "MXFP6_E2M3_P6UINT4": MXFP6_E2M3_P6UINT4_SCHEME,
     "MXFP3_E2M0": MXFP3_E2M0_SCHEME,
+    "NVFP4_2OF4": NVFP4_2OF4_SCHEME,  # [nvfp4-2of4-export]
     "MXFP8": MXFP8_SCHEME,
     "MXFP8_E4M3": MXFP8_SCHEME,
     "MXFP8_E5M2": MXFP8_SCHEME,
