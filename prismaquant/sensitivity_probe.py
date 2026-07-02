@@ -1774,12 +1774,25 @@ def load_calibration(tokenizer, source: str, n_samples: int,
         rng_shuffle = random.Random(calib_seed)
         rng_shuffle.shuffle(texts)
     random.seed(calib_seed)
+    # Keyhole fix (2026-07-03): calibration rows are curated ~target-token
+    # windows; a RANDOM window start slices through system+<tools> blocks and
+    # a hard `< seqlen` skip drops curated rows into cross-row packing.
+    # Both behaviors are env-gated; defaults are byte-identical to history.
+    import os as _os
+    _anchor_head = _os.environ.get("PRISMAQUANT_CALIB_WINDOW_ANCHOR", "random") == "head"
+    _pad_short = _os.environ.get("PRISMAQUANT_CALIB_PAD_SHORT", "0") == "1"
+    _eos_pad = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
     samples = []
     for t in texts:
         ids = tokenizer(t, return_tensors="pt", truncation=False).input_ids
         if ids.size(1) < seqlen:
+            if _pad_short and ids.size(1) >= seqlen // 2:
+                _row = ids[0].tolist() + [_eos_pad] * (seqlen - ids.size(1))
+                samples.append(torch.tensor(_row, dtype=torch.long))
+                if len(samples) >= n_samples:
+                    break
             continue
-        start = random.randint(0, ids.size(1) - seqlen)
+        start = 0 if _anchor_head else random.randint(0, ids.size(1) - seqlen)
         samples.append(ids[0, start:start + seqlen])
         if len(samples) >= n_samples:
             break
