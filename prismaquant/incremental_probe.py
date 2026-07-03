@@ -1158,12 +1158,44 @@ def _compute_global_precompute(
 
     for d in range(prefetch_depth):
         ctx.schedule_prefetch(d)
-    # v22 Fix E1: keep activations on device through phase-1 to avoid
-    # the per-layer .cpu() sync that stalls the forward pipeline. We
-    # batch the device→host transfer at the END of phase-1 in a single
-    # call. The pickled precompute cache (and downstream phase-3) want
-    # CPU tensors, which we produce after the loop.
-    device_acts: list[torch.Tensor] = [hidden.detach()]
+    # v23 (2026-07-04): stream each layer's boundary activation to a
+    # per-layer HOST buffer during phase-1 (async, side stream — no
+    # forward stall), instead of the v22 accumulate-on-device + final
+    # torch.stack().cpu(). The v22 path held (L+1)·B·T·H on device PLUS
+    # a same-sized transient at the stack, none of it accounted by the
+    # LayerCache budget: at 64×2048 on the 35B that spike OOM-killed the
+    # phase-1→2 boundary; at 128×4096 it wedged the host (hard reboot).
+    # Values are identical — only the transfer strategy changes.
+    # PROBE_ACT_HOST_BUFFER=0 restores the v22 path.
+    _host_buffer = _env_flag("PROBE_ACT_HOST_BUFFER", default=True)
+    t_h2h = time.time()
+    if _host_buffer:
+        _pin_max_gb = float(os.environ.get("PROBE_ACT_PIN_MAX_GB", "32"))
+        _act_bytes = hidden.element_size() * hidden.nelement() * (num_layers + 1)
+        _pin = (device.type == "cuda"
+                and _act_bytes <= _pin_max_gb * (1 << 30))
+        activations_cpu = [
+            torch.empty(hidden.shape, dtype=hidden.dtype, device="cpu",
+                        pin_memory=_pin)
+            for _ in range(num_layers + 1)
+        ]
+        _copy_stream = (torch.cuda.Stream(device=device)
+                        if device.type == "cuda" else None)
+
+        def _capture_act(i: int, t: torch.Tensor) -> None:
+            if _copy_stream is not None:
+                _copy_stream.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(_copy_stream):
+                    activations_cpu[i].copy_(t, non_blocking=True)
+                # Keep t's storage out of the allocator's reuse pool until
+                # the async copy has drained.
+                t.record_stream(_copy_stream)
+            else:
+                activations_cpu[i].copy_(t)
+
+        _capture_act(0, hidden.detach())
+    else:
+        device_acts: list[torch.Tensor] = [hidden.detach()]
     for L in range(num_layers):
         load_t0 = time.time()
         src = ctx.install(L)
@@ -1184,7 +1216,10 @@ def _compute_global_precompute(
             )
         fwd_s = time.time() - fwd_t0
         hidden = out
-        device_acts.append(hidden.detach())
+        if _host_buffer:
+            _capture_act(L + 1, hidden.detach())
+        else:
+            device_acts.append(hidden.detach())
         ctx.unload(L)
         if L % 8 == 0 or L == num_layers - 1:
             print(f"[incremental/global] fwd L{L:02d}  src={src}  "
@@ -1195,18 +1230,18 @@ def _compute_global_precompute(
     # phase-3's isolated forwards can reconstruct it.
     shared_pass_state = _profile.capture_forward_pass_state(pass_state)
 
-    # v22 Fix E1: batched device→host transfer for the activations
-    # captured during phase-1. All have the same (B, T, H) shape so we
-    # stack into one (L+1, B, T, H) tensor and do a single .cpu() —
-    # 62 individual transfers collapsed into one. After the copy lands,
-    # we split back into a list of CPU tensors so the rest of the code
-    # (precompute cache pickle, phase-3 reads) sees the original layout.
-    t_h2h = time.time()
-    stacked = torch.stack(device_acts, dim=0).cpu()
-    activations_cpu: list[torch.Tensor] = [
-        stacked[i].clone() for i in range(stacked.size(0))
-    ]
-    del device_acts, stacked
+    if _host_buffer:
+        # Drain outstanding async copies; buffers were written in place.
+        if _copy_stream is not None:
+            _copy_stream.synchronize()
+    else:
+        # v22 legacy: batched device→host transfer via a stacked monolith.
+        t_h2h = time.time()
+        stacked = torch.stack(device_acts, dim=0).cpu()
+        activations_cpu = [
+            stacked[i].clone() for i in range(stacked.size(0))
+        ]
+        del device_acts, stacked
     print(f"[incremental/global] phase-1 forward: {time.time()-t_phase:.1f}s  "
           f"(host transfer {time.time()-t_h2h:.1f}s)  "
           f"{ctx.layer_cache.summary()}", flush=True)

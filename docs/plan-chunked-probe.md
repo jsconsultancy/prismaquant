@@ -1,8 +1,42 @@
 # Plan: Chunked phase-1/2/3 for `incremental_probe` (remove the N×T memory wall)
 
-**Status:** planned, not started. **Priority:** medium — after the `pq-qwen35b-v32` verdict lands.
-**Executor:** any capable model/engineer following this plan verbatim. Written 2026-07-04
+**Status:** PARTIALLY SHIPPED 2026-07-04 (see update below). **Executor for the rest:**
+any capable model/engineer following this plan verbatim. Originally written 2026-07-04
 after the 35B OOM saga (3 probe OOMs incl. one host hang; see `backup_oom{1,2,3}_qwen35b-v32/`).
+
+## 0. UPDATE 2026-07-04 — root cause found; the 64×2048 blocker is FIXED
+
+Code reading (Fable 5) sharpened the diagnosis beyond §1's phase-level model:
+
+- **The device-side killer was v22 "Fix E1"** in `_compute_global_precompute`:
+  phase-1 retained EVERY per-layer boundary activation on device
+  (`device_acts`, (L+1)·B·T·H total) and then allocated a same-sized transient
+  at `torch.stack(device_acts).cpu()` — none of it accounted by the
+  LayerCache/autoscale budget. At 64×2048 on the 35B: 21 GiB held + 21 GiB
+  stack spike on top of an 87.8 GB LayerCache budget → the observed
+  phase-1→2 boundary OOM. At 128×4096: 84 GiB held → host wedge.
+- **§3's estimator question is RESOLVED — best case.** The Fisher is already
+  per-token exact: the backward hooks compute `Σ_t gy_t²⊗x_t²` (see the
+  "CORRECT empirical-Fisher" comment near `incremental_probe.py:1277`), so
+  ANY batch chunking is mathematically additive. No estimator change ever.
+- **Phase-2 is already batch-chunked** (chunked CE through lm_head).
+- **SHIPPED (v23):** phase-1 now streams each boundary activation into a
+  per-layer HOST buffer via an async side-stream copy (no forward stall,
+  no device accumulation, no stack spike). Env `PROBE_ACT_HOST_BUFFER=0`
+  restores the legacy path; `PROBE_ACT_PIN_MAX_GB` (default 32) bounds
+  pinned allocation. Equivalence-tested on Qwen3-0.6B (h_trace parity,
+  new vs legacy). **This alone unlocks 64×2048 on the 35B** (host cost
+  ≈21 GiB of pageable/pinned RAM; device holds only the live hidden).
+
+**What REMAINS from this plan (needed only for 128×4096-class profiles):**
+1. Host-RAM bound: `activations_cpu` is (L+1)·B·T·H in RAM (84 GiB at
+   128×4096) and is pickled into the precompute cache. Fix = back the
+   buffers with a disk memmap (`torch.from_file`), write slices in phase-1,
+   read slices in phase-3; skip pickling the tensors (cache = memmap file +
+   meta). §4-§7 below still describe the test/rollout discipline.
+2. Optional phase-3 replay chunking (§4 "Phase-3"): per-shard sample-chunk
+   loop. Not needed at 64×2048 (per-layer active ≈6 GB); needed ≥128×4096.
+3. Autoscale should account for whichever buffers remain device-side.
 
 ## 1. Problem
 
