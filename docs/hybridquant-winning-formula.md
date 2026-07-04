@@ -59,7 +59,8 @@ path does not — a structural advantage of this track for lm_head bytes).
 
 | Piece | Path (DGX) |
 |---|---|
-| quant driver | `~/1-quantize-modelopt.sh [RUN_NAME] [CALIB]` |
+| quant driver (generic, USE THIS) | `~/hybridquant.sh <MODEL> <RUN_NAME> [CALIB] [RECIPE]` (repo: `tools/hybridquant.sh`) |
+| quant driver (June original, 35B-hardcoded) | `~/1-quantize-modelopt.sh [RUN_NAME] [CALIB]` |
 | toolkit | `~/Model-Optimizer` (NVIDIA TensorRT Model-Optimizer, git-main; June ck `g9048d13b8`) |
 | recipe | `modelopt_recipes/huggingface/qwen3_5_moe/ptq/w4a16_nvfp4_mse-fp8_attn-kv_fp8_cast.yaml` (PR #1620; quant_cfg shared with the `qwen3_5` dense variant) |
 | calib builder | `~/build-opencode-calib.py <out.jsonl> [n=600] [min_score=0.9]` |
