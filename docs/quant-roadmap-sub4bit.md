@@ -68,30 +68,51 @@ below NVFP4 being USED well on this box.
 | MXFP3 / 1-2 bit kernels | 3/1-2 | kernels exist (62b1722), unproven quality | last rung, pin-only |
 | W4A16 (GPTQ-style) | 4+ | tried, failed on this stack (`_w4a16_probe`, manifests in `_reclaimed-manifests/`) | deprioritize; NVFP4 dominates it here |
 
-**The credible sub-4 recipe** (mixed, not uniform — uniform sub-4 is how quality dies):
+**⚠ 2026-07-04 CORRECTION (Jason): 2:4 sparsity is a DEAD END on this stack.**
+Upstream vLLM removed 2:4 sparsity support, and measured serving never
+exceeded dense NVFP4 on GB10. Post-mortem on why the theory didn't transfer:
+the "sparse mma ≈ 2× dense" figure is compute-bound; DECODE is memory-bound,
+where 2:4's real ceiling is the byte ratio (3.5/4.5 ≈ 1.16×), and metadata
+decode + ordered-layout overhead consumes it. Carrying custom sparse patches
+against a vLLM that dropped the plumbing = permanent divergence tax for a
+losing format. → Do NOT invest further; `vllm_patches/nvfp4_2of4` is archive
+material (keep committed for the record, do not extend).
+
+**Reframe: what sub-4 is FOR on a 121 GB box.** On the 35B, 4.87→3.8 bpp saves
+~4-5 GB — marginal (KVarN KV's 1.56× gives more headroom). Sub-4's real value
+is **fitting the next model class up**: a 70-100B-A~10B MoE at ~3.6-4.0 bpp
+lands in 32-50 GB and serves comfortably. Aim sub-4 work at that target.
+
+**The revised sub-4 recipe** (mixed, not uniform — uniform sub-4 is how quality dies):
 ```
-TARGET_BITS 3.8–4.2 with formats {BF16, FP8, NVFP4, NVFP4_2of4(pinned)}
+TARGET_BITS 3.6–4.2 with formats {BF16, FP8, NVFP4, MXFP3(pinned)}
++ per-expert width levers (the MoE-native path, below)
 ```
-- [ ] **Step 1 — consensus pin-set for 2:4** (from the 27B lessons §3):
-      candidates = layers in (low h_trace decile) ∩ (small measured 2:4-ΔKL)
-      ∩ (4-bit in the production-validated allocation). Never pin what the
-      reference protected. Tools: probe.pkl h_trace × mean-sq-weight,
-      `validate_assignments_kl` per-assignment mode for 2:4-ΔKL.
-- [ ] **Step 2 — measured binary search** on pin-set size with the 13-min bench
-      (surrogates rank, MEASUREMENT decides — the ΔKL surrogate over-predicts
-      2:4 badly, known).
-- [ ] **Step 3 — commit the uncommitted STEP6 files** (`vllm_patches/nvfp4_2of4/*`
-      torch.compile wrapping) before any of this — they're load-bearing.
-- [ ] Step 4 — only if 2:4 ladder holds quality: repeat with MXFP3 on the
-      bottom-decile-of-bottom-decile. Expect diminishing returns; the MoE's
-      256 experts are the richest pinning surface (per-expert Fisher now
-      measurable with wide probes — v25 unlocked ~32K tokens/expert at 128×4096).
+- [ ] **Step 0 — measure MXFP3 Tier-2 serving viability** (the gate for the
+      whole ladder): the fork has MXFP3 kernels + throughput tuning
+      (commit 62b1722), and Tier-2 dense Triton inline-dequant is
+      production-proven on GB10 for codes8 (db2c54c). One bench answers
+      whether MXFP3 decode ≥ NVFP4 decode × (3.5/4.5 bytes). If not — stop;
+      the ladder below NVFP4 has no serving-fast rung on sm_121a today, and
+      sub-4 waits for kernels (or runs on the per-expert levers only).
+- [ ] **Step 1 — per-expert, frequency-weighted allocation (MoE-native sub-4,
+      needs NO new kernels):** with wide probes (v25) giving real per-expert
+      Fisher + routing counts, allocate RARE experts to the lowest servable
+      format and hot experts higher. On a 256-expert MoE the routing tail is
+      long — effective bpp can cross below 4 while tool/coding quality holds.
+      Extension: **expert pruning** — never/rarely-routed experts dropped
+      outright (verify router renormalization at serve time first).
+- [ ] **Step 2 — MXFP3 pin-set via consensus** (only if Step 0 passes):
+      (low h_trace×msw decile) ∩ (small measured MXFP3-ΔKL) ∩ (4-bit in the
+      validated allocation); never pin what the reference protected; measured
+      binary search with the 13-min bench (surrogates rank, MEASUREMENT decides).
 
 **Why this can beat Unsloth/DwarfStar-class results here:** (a) measured-KL +
 agentic-scored selection (they select on proxies); (b) per-expert granularity
-on a 256-expert MoE (huge pinning surface); (c) 2:4 gives real SPEED on sm_121a
-(sparse mma ≈ 2× dense fp4 throughput), not just size — performance AND quality;
-(d) the ratchet prevents shipping a regression.
++ routing-frequency weighting on a 256-expert MoE — a pinning surface their
+uniform-per-layer schemes don't touch; (c) the ratchet prevents shipping a
+regression; (d) honest scoping: sub-4 targets bigger-model enablement, where
+the quality bar per GB actually pays.
 
 ## 5. Generalization to other models (explicit objective)
 
