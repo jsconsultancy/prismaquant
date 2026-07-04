@@ -131,8 +131,9 @@ true footprint). Classify: `.experts.` → routed (multiply by topk/n_experts);
 `mtp` → drafter; `lm_head` → always (read fully every token); else → always.
 `ceiling ≈ 210 GB/s ÷ GiB-per-token`. Validated: prod predicted 90, measured 92;
 challenger predicted 46, measured 53-55 (MTP adds its multiplier to both).
-Reference implementation: `active_bytes.py` (session scratchpad / DGX `/tmp`,
-reproduce from this description — it's ~40 lines).
+Reference implementation: **`tools/active_bytes.py`** (this repo; also on the
+DGX at `/tmp/active_bytes.py`). Usage:
+`python3 tools/active_bytes.py <prod_snapshot_dir> <candidate_dir>`.
 
 **Measurement trap (burned 2026-07-04):** hub-cache snapshots can be
 INCOMPLETE (a missing 9.4 GB shard produced a wrong 12.5 GiB prod figure and
