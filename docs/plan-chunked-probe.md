@@ -1,8 +1,24 @@
 # Plan: Chunked phase-1/2/3 for `incremental_probe` (remove the N×T memory wall)
 
-**Status:** PARTIALLY SHIPPED 2026-07-04 (see update below). **Executor for the rest:**
-any capable model/engineer following this plan verbatim. Originally written 2026-07-04
-after the 35B OOM saga (3 probe OOMs incl. one host hang; see `backup_oom{1,2,3}_qwen35b-v32/`).
+**Status:** ✅ FULLY SHIPPED 2026-07-04 (v23 host-buffer + v24 memmap + v25 replay
+chunking, all equivalence-tested). This doc is retained as the design record and
+for the residual items in §0.5. Originally written 2026-07-04 after the 35B OOM
+saga (3 probe OOMs incl. one host hang; see `backup_oom{1,2,3}_qwen35b-v32/`).
+
+## 0.5 SHIPPED SUMMARY + residuals
+
+| Piece | Env knob (default) | Verified |
+|---|---|---|
+| v23 phase-1 host buffers | `PROBE_ACT_HOST_BUFFER=1`, `PROBE_ACT_PIN_MAX_GB=32` | bit-exact (0.0, 197/197) |
+| v24 memmap backing | `PROBE_ACT_MEMMAP_MIN_GB=48` (auto above) | bit-exact + loader test |
+| v25 phase-3 replay chunking | `PROBE_REPLAY_CHUNK_SAMPLES=0` (off) | rank-identity 1.0; fp32 5.4e-7; bf16 1.1e-3 = accumulation rounding (fp32 discriminator proved noise, not bug) |
+
+Wide-profile recipe (35B, 121 GB): `NSAMPLES=128 SEQLEN=4096 PROBE_REPLAY_CHUNK_SAMPLES=8`
+(+ head-anchor/pad-short envs). Memmap engages automatically (~84 GiB acts).
+**Residuals (small):** MTP/visual shard runners still full-batch (single-layer,
+fine at any profile); autoscale still budgets phase-3 with full-N `per_layer_active`
+(conservative — worst case it picks a smaller LPS than needed when chunking is on);
+equivalence gate for bf16 runs is rank-identity + ≤~2e-3, NOT bit-exactness.
 
 ## 0. UPDATE 2026-07-04 — root cause found; the 64×2048 blocker is FIXED
 

@@ -1568,6 +1568,27 @@ def _load_precompute_cache(path: Path, expected_meta: dict[str, Any],
     )
 
 
+def _slice_batch_state(obj: Any, cs: int, ce: int, b_full: int) -> Any:
+    """v24: slice batch-shaped forward state for phase-3 replay chunking.
+
+    Recursively slices any tensor whose leading dim equals the FULL batch
+    size (e.g. Gemma4 per-layer shared K/V, batch-shaped rotary tables).
+    Broadcast-shaped state (leading dim 1, (T,·) tables, masks) passes
+    through untouched. No-op when the chunk covers the whole batch."""
+    if cs == 0 and ce == b_full:
+        return obj
+    if torch.is_tensor(obj):
+        return obj[cs:ce] if (obj.dim() > 0 and obj.size(0) == b_full
+                              and b_full > 1) else obj
+    if isinstance(obj, tuple):
+        return tuple(_slice_batch_state(o, cs, ce, b_full) for o in obj)
+    if isinstance(obj, list):
+        return [_slice_batch_state(o, cs, ce, b_full) for o in obj]
+    if isinstance(obj, dict):
+        return {k: _slice_batch_state(v, cs, ce, b_full) for k, v in obj.items()}
+    return obj
+
+
 # ---------------------------------------------------------------------------
 # Per-shard body runner — phase-3 of streaming_probe, scoped to the
 # Linears matching this shard's regex. Phase-1 + Phase-2 are now global
@@ -2283,85 +2304,110 @@ def _run_body_streaming_shard(
                         layer_packed_handles.append(
                             experts_mod.register_forward_hook(_exp_fwd))
 
-            # Forward + backward for this layer with the full batch.
-            x_in = activations_cpu[L].to(device).to(dtype).detach().requires_grad_(True)
+            # Forward + backward for this layer. v24: optionally in
+            # sample-chunks (PROBE_REPLAY_CHUNK_SAMPLES>0) so device
+            # residency scales with chunk·T instead of N·T — per-token
+            # Fisher is exactly additive across chunks (see the
+            # "CORRECT empirical-Fisher" note in the phase-2 hooks).
+            # Default 0 = legacy single full-batch pass, byte-identical.
+            _replay_chunk = int(os.environ.get(
+                "PROBE_REPLAY_CHUNK_SAMPLES", "0") or 0)
+            _B_full = int(activations_cpu[L].size(0))
+            if _replay_chunk <= 0 or _replay_chunk >= _B_full:
+                _chunk_bounds = [(0, _B_full)]
+            else:
+                _chunk_bounds = [(s, min(s + _replay_chunk, _B_full))
+                                 for s in range(0, _B_full, _replay_chunk)]
+            _next_grad = (torch.empty_like(activations_cpu[L])
+                          if len(_chunk_bounds) > 1 else None)
             bwd_t0 = time.time()
-            out = _call_layer(
-                layers[L], x_in,
-                position_embeddings=position_embeddings,
-                attention_mask=causal_mask,
-                position_ids=position_ids,
-                **_shard_profile.extra_layer_kwargs(
-                    input_ids=calib.to(device) if calib is not None else None),
-                # KV-sharing layers (Gemma4) reuse K/V captured in phase-1;
-                # reconstruct that per-layer slice for this isolated forward.
-                **_shard_profile.isolated_layer_pass_state(
-                    precomputed.shared_pass_state, layers[L]),
-            )
-            out.backward(grad_out.to(device))
+            for _cs, _ce in _chunk_bounds:
+                x_in = (activations_cpu[L][_cs:_ce].to(device).to(dtype)
+                        .detach().requires_grad_(True))
+                out = _call_layer(
+                    layers[L], x_in,
+                    position_embeddings=_slice_batch_state(
+                        position_embeddings, _cs, _ce, _B_full),
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    **_shard_profile.extra_layer_kwargs(
+                        input_ids=(calib[_cs:_ce].to(device)
+                                   if calib is not None else None)),
+                    # KV-sharing layers (Gemma4) reuse K/V captured in
+                    # phase-1; reconstruct (and batch-slice) that
+                    # per-layer state for this isolated forward.
+                    **_slice_batch_state(
+                        _shard_profile.isolated_layer_pass_state(
+                            precomputed.shared_pass_state, layers[L]),
+                        _cs, _ce, _B_full),
+                )
+                out.backward(grad_out[_cs:_ce].to(device))
+                out = None  # free the graph before the drain (name stays
+                # bound — the shard-end cleanup `del`s it).
+
+                # v22 Fix B: drain the deferred-compute queue. The bwd hook
+                # only queued (x, gy) refs; now we run the per-Linear Fisher
+                # matmul in a tight Python loop, back-to-back, so the CUDA
+                # driver's command queue stays full and SM utilization rises.
+                # Under v24 chunking this drains once per chunk (required —
+                # the queue pins that chunk's activations until computed);
+                # every accumulator below is additive across drains.
+                if deferred_compute and deferred_queue:
+                    for name, x, gy, mod_ref in deferred_queue:
+                        gy2 = gy.reshape(-1, gy.size(-1))
+                        x2 = x.reshape(-1, x.size(-1))
+                        T = x2.size(0)
+                        gy2_sq = gy2.pow(2)
+                        x2_sq = x2.pow(2)
+                        chunk_h = (gy2_sq.t() @ x2_sq).float()
+                        if collect_h_full:
+                            acc_g2_per_token[name].append(
+                                gy2_sq.sum(dim=1).detach().to(
+                                    "cpu", dtype=torch.float32)
+                            )
+                        if collect_h_full:
+                            acc = acc_h_full.get(name)
+                            if acc is None:
+                                acc = torch.zeros(
+                                    int(gy2.size(1)), int(x2.size(1)),
+                                    dtype=torch.float32, device="cpu")
+                                acc_h_full[name] = acc
+                            acc.add_(chunk_h.to("cpu"))
+                        h_trace_dev = chunk_h.sum()
+                        if deferred_sync:
+                            slot = device_accums.get(name)
+                            if slot is None:
+                                slot = (
+                                    torch.zeros((), device=h_trace_dev.device,
+                                                dtype=torch.float32),
+                                    torch.zeros((), device=h_trace_dev.device,
+                                                dtype=torch.float32),
+                                )
+                                device_accums[name] = slot
+                            slot[0].add_(h_trace_dev)
+                        else:
+                            acc_stats[name]["h_trace_raw"] += float(
+                                h_trace_dev.item())
+                        if not collect_h_full:
+                            w = mod_ref.weight
+                            if w is not None and not w.is_meta:
+                                h_w2_dev = (
+                                    chunk_h * w.detach().float().pow(2)
+                                    .to(chunk_h.device)
+                                ).sum()
+                                if deferred_sync:
+                                    device_accums[name][1].add_(h_w2_dev)
+                                else:
+                                    acc_stats[name]["h_w2_sum_raw"] += float(
+                                        h_w2_dev.item())
+                        acc_stats[name]["n_tokens_seen"] += T
+                    deferred_queue.clear()
+
+                if _next_grad is not None:
+                    _next_grad[_cs:_ce].copy_(
+                        x_in.grad.detach().to("cpu"))
             bwd_s = time.time() - bwd_t0
             phase_bwd_s += bwd_s
-
-            # v22 Fix B: drain the deferred-compute queue. The bwd hook
-            # only queued (x, gy) refs; now we run the per-Linear Fisher
-            # matmul in a tight Python loop, back-to-back, so the CUDA
-            # driver's command queue stays full and SM utilization rises.
-            #
-            # The math is identical to the inline path — same sequence
-            # of ops per Linear, same result. Just decoupled from the
-            # autograd engine's serial Python callback dispatch. When
-            # deferred_sync is also on (typical), the per-Linear
-            # h_trace / h_w2_sum stay device-resident here too.
-            if deferred_compute and deferred_queue:
-                for name, x, gy, mod_ref in deferred_queue:
-                    gy2 = gy.reshape(-1, gy.size(-1))
-                    x2 = x.reshape(-1, x.size(-1))
-                    T = x2.size(0)
-                    gy2_sq = gy2.pow(2)
-                    x2_sq = x2.pow(2)
-                    chunk_h = (gy2_sq.t() @ x2_sq).float()
-                    if collect_h_full:
-                        acc_g2_per_token[name].append(
-                            gy2_sq.sum(dim=1).detach().to(
-                                "cpu", dtype=torch.float32)
-                        )
-                    if collect_h_full:
-                        acc = acc_h_full.get(name)
-                        if acc is None:
-                            acc = torch.zeros(
-                                int(gy2.size(1)), int(x2.size(1)),
-                                dtype=torch.float32, device="cpu")
-                            acc_h_full[name] = acc
-                        acc.add_(chunk_h.to("cpu"))
-                    h_trace_dev = chunk_h.sum()
-                    if deferred_sync:
-                        slot = device_accums.get(name)
-                        if slot is None:
-                            slot = (
-                                torch.zeros((), device=h_trace_dev.device,
-                                            dtype=torch.float32),
-                                torch.zeros((), device=h_trace_dev.device,
-                                            dtype=torch.float32),
-                            )
-                            device_accums[name] = slot
-                        slot[0].add_(h_trace_dev)
-                    else:
-                        acc_stats[name]["h_trace_raw"] += float(
-                            h_trace_dev.item())
-                    if not collect_h_full:
-                        w = mod_ref.weight
-                        if w is not None and not w.is_meta:
-                            h_w2_dev = (
-                                chunk_h * w.detach().float().pow(2)
-                                .to(chunk_h.device)
-                            ).sum()
-                            if deferred_sync:
-                                device_accums[name][1].add_(h_w2_dev)
-                            else:
-                                acc_stats[name]["h_w2_sum_raw"] += float(
-                                    h_w2_dev.item())
-                    acc_stats[name]["n_tokens_seen"] += T
-                deferred_queue.clear()
 
             # v21 #1: batched device→host transfer of the per-Linear
             # h_trace / h_w2_sum accumulators built up in the bwd hooks.
@@ -2389,8 +2435,10 @@ def _run_body_streaming_shard(
                 full_key = f"{layer_prefix}{local_key}"
                 if full_key in acc_stats:
                     acc_stats[full_key]["h_trace_raw"] += float(raw)
+                    # v24: full-batch token count (x_in may be the last chunk).
                     acc_stats[full_key]["n_tokens_seen"] = \
-                        acc_stats[full_key].get("n_tokens_seen", 0) + x_in.size(0) * x_in.size(1)
+                        acc_stats[full_key].get("n_tokens_seen", 0) \
+                        + _B_full * int(activations_cpu[L].size(1))
             # Per-expert Fisher trace decomposition. channel_acc[key] is
             # [E, M] (grad² summed over the in-feature dim); summing over
             # M collapses to [E] — per-expert Fisher trace. Stored as a
@@ -2412,7 +2460,8 @@ def _run_body_streaming_shard(
                     acc_stats[full_key]["h_trace_per_expert_raw"] = summed
             packed_channel_acc.clear()
 
-            grad_out = x_in.grad.detach().clone().cpu()
+            grad_out = (_next_grad if _next_grad is not None
+                        else x_in.grad.detach().clone().cpu())
 
             for h in handles:
                 h.remove()
