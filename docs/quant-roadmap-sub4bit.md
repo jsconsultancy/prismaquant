@@ -267,11 +267,28 @@ always-active layers are read EVERY token (256/8 = 32× an expert's
 amortized rate), yet the allocator parked BF16 exactly there while matching
 prod's expert budget. Fix: price each layer's bits by activation frequency
 (a per-token-byte budget or a second constraint), or cheaply approximate with
-a format floor. **Immediate ratchet move (uses cached probe/cost, no new
-pipeline run):** pin all non-expert layers to ≤FP8 (attn/dense/embed/lm_head;
-NVFP4A16 once servable), leave experts as-is (already matched), re-run
-allocator+recache+export only, re-bench. Target always-active+lm_head ≈ prod's
-1.8 GiB → ~2.3 GiB/token → prod-class decode, ~21 GiB, PrismaQuant experts.
+a format floor.
+
+**Ratchet move EXECUTED and REJECTED (fp8aa, 2026-07-04):** pinned all 240
+BF16 always-active/shared entries → FP8 + lm_head FP8, recache+export from
+caches (layer_config_fp8aa.json; render cache retains the FP8 renders for
+cheap re-export). Results:
+- quantized-lm_head export **fails engine init** on the ct path (vLLM rejects
+  quantized ParallelLMHead — as the exporter's own `--ignore` docstring warns);
+- BF16-head fallback: active 3.58 GiB/token → predicted ~59, **measured 60.1
+  tok/s** (active-bytes law, third exact hit) — fails the ≥82 gate; conc4 also
+  collapsed 0/8 (unexplained, not pursued);
+- root limit: **FP8 storage cannot match prod's 4-bit shared-experts +
+  lm_head** (2.10+0.47 vs prod 1.55+0.27 GiB), and the ct stack has no
+  servable W4A16 4-bit scheme to close it.
+**Conclusion — the ct-track PrismaQuant lane cannot win the 35B serving crown
+on this stack.** Its remaining lanes: (a) dense models (active=stored, no
+placement trap), (b) backport upstream ct W4A16-NVFP4 via `vllm_patches/`
+(then re-run this exact pin with NVFP4A16 on shared+lm_head), or (c) teach
+the exporter to emit modelopt-format checkpoints (bigger lift). The 35B
+crown holder is HybridQuant/ModelOpt — formula in
+`hybridquant-winning-formula.md`, now the default recipe for new MoE models
+(first application: Qwen-AgentWorld-35B-A3B, 2026-07-04).
 
 ## Prod-vs-PrismaQuant: what prod actually does "right" (2026-07-04 synthesis, REVISED after postmortem)
 
