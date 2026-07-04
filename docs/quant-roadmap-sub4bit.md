@@ -346,6 +346,20 @@ big-model download must be disk-gated AND serialized against concurrent
 export/render writers (a 65 G download died at 96%-full and nearly wedged a
 live run).
 
+**Rule 3 (2026-07-04 evening, cost: a full host OOM-wedge + reboot):
+NEVER send `prompt_logprobs` requests with long prompts to a vLLM server on
+GB10.** A single 128 K-token `prompt_logprobs` completion against live prod
+forced full-vocab logits materialization per 16 K prefill chunk (~10 GB fp32
+each) + host-side accumulation of 128 K logprob entries on top of prod's 85 G
+→ NVRM NO_MEMORY spam (19:33) → `sshd invoked oom-killer` (19:46, box
+unreachable) → reboot. Same wedge signature as the June incident. Safe
+alternative for positional-quality curves: **decode-logprob curve** — generate
+a few tokens with `logprobs` (not `prompt_logprobs`) at increasing context
+lengths; the engine then computes one vocab-row per generated token only.
+Plain long-prompt generation WITHOUT prompt_logprobs is safe (last-position
+logits only). Post-reboot note: GPU boot-state changed again — re-test the
+>30 GiB BF16 load wall on THIS boot before assuming it persists.
+
 ## Load-hang RCA (prod, 2026-07-04) — mitigation was upgraded to diagnosis
 
 Evidence from the current container's full log history: compile caches WORK

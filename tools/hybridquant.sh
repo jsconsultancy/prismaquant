@@ -103,6 +103,14 @@ if [ "$rc" = "0" ] && [ -f "$OUT_HOST/config.json" ]; then
   # Container writes as root; fs.protected_hardlinks blocks cp -al on
   # root-owned files (burned 2026-07-04 on the AgentWorld run).
   sudo chown -R jason:jason "$OUT_HOST" 2>/dev/null || true
+  # Post-export gate (gaps A4+A6): format histogram + active-bytes ceiling.
+  # Catches silent export drift and under-quantized always-active placement
+  # BEFORE any serve/bench time is spent.
+  if ! python3 /home/jason/bench/verify_export.py "$OUT_HOST" ${VERIFY_REF:+--ref "$VERIFY_REF"}; then
+    echo "FAIL verify_export" > "$FAIL"
+    echo "[quant] export FAILED the verify gate — not placing hub link"
+    exit 1
+  fi
   rm -rf "$HUBDIR"; mkdir -p "$HUBDIR"; cp -al "$OUT_HOST"/. "$HUBDIR"/ && echo "[place] -> $HUBDIR"
   python3 /home/jason/bench/active_bytes.py "$OUT_HOST" "$OUT_HOST" 2>/dev/null | head -12 || true
   echo DONE > "$DONE"; echo "[quant] OK -> $OUT_HOST"
