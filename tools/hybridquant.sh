@@ -100,6 +100,9 @@ docker logs --tail 40 "$CTR" 2>&1 | sed 's/^/[ctrlog] /'
 
 if [ "$rc" = "0" ] && [ -f "$OUT_HOST/config.json" ]; then
   du -shL "$OUT_HOST" 2>/dev/null
+  # Container writes as root; fs.protected_hardlinks blocks cp -al on
+  # root-owned files (burned 2026-07-04 on the AgentWorld run).
+  sudo chown -R jason:jason "$OUT_HOST" 2>/dev/null || true
   rm -rf "$HUBDIR"; mkdir -p "$HUBDIR"; cp -al "$OUT_HOST"/. "$HUBDIR"/ && echo "[place] -> $HUBDIR"
   python3 /home/jason/bench/active_bytes.py "$OUT_HOST" "$OUT_HOST" 2>/dev/null | head -12 || true
   echo DONE > "$DONE"; echo "[quant] OK -> $OUT_HOST"
