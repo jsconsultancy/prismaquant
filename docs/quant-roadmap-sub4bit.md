@@ -170,6 +170,41 @@ MiniMax, DSv4, Nemotron-H skeleton). Per-model checklist to reuse everything:
 6. KVarN handover list (other repo) — G1 long-context matrix pairs with any
    promoted artifact.
 
+## Prod-vs-PrismaQuant: what prod actually does "right" (2026-07-04 synthesis)
+
+Not calibration sophistication — ModelOpt's recipe is blunt (uniform W4A16 MoE
++ FP8 linears; no Fisher, no measured selection). Its edge is ONE conservative
+format-class choice: **it never quantizes MoE activations** (W4A16), and the
+allocation-independent L/O deficit in our W4A4 family points at exactly that
+discriminator. Prod also pays for it: ~0.15-0.3 bpp larger, K Safety 81,
+±1-scenario nondeterminism (Marlin atomics), TC-42/TC-60 safety criticals.
+"Prod is luck" is half-right: it flipped no coins, it just declined the one
+risky bet (act4) we took. If the A16 A/B confirms, PrismaQuant placement +
+act16 formats should strictly dominate ModelOpt (same conservatism where it
+matters + provably better weight placement + smaller + bit-stable) — that is
+the hypothesis under test, not an assertion.
+
+**PrismaAURA comparison status:** no AURA Qwen3.6-35B-A3B exists (checked
+2026-07-04: rdtand ships only the 27B — beaten in June, 94/93, layer-verified
+— and Ornith-1.0-35B, a different base). On the 35B, prod's ModelOpt is the
+strongest external reference available.
+
+## Load-hang RCA (prod, 2026-07-04) — mitigation was upgraded to diagnosis
+
+Evidence from the current container's full log history: compile caches WORK
+(AOT load, torch.compile 4.5 s/0.15 s; cache dirs populated — the Jul-3
+persistence fix held), and **weight loads are bimodal: 7.2 s warm vs 131 s
+cold page-cache** for the same 21 GB artifact. Under NVMe contention (quant
+render caches write ~90 GB on the same disk) a cold load plausibly stretches
+to 15-20+ min and *looks* hung. Historical hang(s) are best explained by the
+since-fixed stack-up: cold torch.compile (~7 min, now cached) + nemotron
+co-residency (memory pressure, now off) + IO contention + one OOM-kill
+mid-load (exit 137, dead-man race, fixed). No unexplained hang exists in the
+post-fix evidence. **Watchdog v2** accordingly restarts only on a confirmed
+STALL (API≠200 AND container log frozen ≥10 min, 40-min backoff, captures
+log tail + free + iostat for the next RCA) — never on slow-but-progressing
+loads. Cron every 5 min; log `~/dq-runs/prod-watchdog.log`.
+
 ## Ops discipline (hard-won; do not relearn)
 
 - Probe OOM guards: `--memory=100g` on pq containers + host RAM watchdog
