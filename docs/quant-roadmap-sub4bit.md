@@ -141,12 +141,25 @@ MiniMax, DSv4, Nemotron-H skeleton). Per-model checklist to reuse everything:
 
 ## 6. Priority queue for Opus (in order — REVISED after the 3-way result)
 
-1. **Chase the L/O systematic deficit**: export an activation-precision A/B —
-   same 4.87 layer_config but NVFP4→NVFP4A16 for the MoE (W4A16; check
-   `format_registry.py` act_bits=None variant + exportable_to_vllm). If L/O
-   recover → the whole family moves to W4A16-style formats and likely matches
-   or beats prod at smaller size. This is the single highest-information
-   experiment available (~1 h via the sibling template).
+1. **Chase the L/O systematic deficit** — two-step, and mind the W4A16 flavor trap
+   (Jason, 2026-07-04: "W4A16 is still stuck at a performance wall"):
+   - **Flavor disambiguation first**: the wall applies to INT4/GPTQ-style
+     `wNa16` (256-expert MoE falls off Marlin's fast path). It does NOT apply
+     to W4A16-**NVFP4** — prod itself is ModelOpt `W4A16_NVFP4` via
+     marlin_utils_fp4 and is the fastest measured config on this box
+     (92 tok/s). The Jul-1 nightly has W4A16-FP4 refs in BOTH the ct linear
+     and ct MoE schemes. Verify at serve time which kernel engages (startup
+     log: MARLIN NvFp4 backend line); do not assume.
+   - **Step A (quality diagnostic, speed irrelevant)**: export 4.87
+     layer_config with NVFP4→NVFP4A16 (`format_registry.py` act_bits=None
+     variant; flip exportable_to_vllm if gated) via the sibling template;
+     bench 2× full-69. L/O recovery ⇒ activation precision confirmed as cause.
+   - **Step B (ship path if confirmed)**: prefer **FP8_DYNAMIC on the
+     implicated layer classes** inside an otherwise-W4A4 allocation
+     (FlashInfer FP8 GEMM is native+fast here — no wall risk, already in
+     FORMATS) — or full NVFP4A16 IF Step A's artifact demonstrably serves at
+     prod-class speed. Never ship a W4A16 flavor without a measured tok/s
+     gate ≥ prod−10%.
 2. Make per-category verdicts statistical: 2× full-69 per candidate in
    `postquant`/sibling scripts (cheap now), gate on consistent deltas only.
 3. Wire agentic scoring into frontier selection (§2.6) + coding eval (§3).
