@@ -314,6 +314,31 @@ risk of that squeeze is the open question the next ratchet iteration answers.
 — and Ornith-1.0-35B, a different base). On the 35B, prod's ModelOpt is the
 strongest external reference available.
 
+## Jul-1 nightly CANNOT load >~30 GiB of BF16 weights (found 2026-07-04, AgentWorld validation)
+
+Serving BF16 Qwen-AgentWorld-35B (64.6 GiB, 21 shards) dies **silently at
+shard 9-10 (~30 GiB loaded) in 4/4 configs**: util 0.66/0.70/0.80/0.85,
+with/without `--enforce-eager`, with/without page-cache drop, with/without
+the June env set (TORCH_CUDA_ARCH_LIST etc.). All 21 shards sha256-verified
+against LFS. No Python traceback, no host oom-kill; kernel log shows NVRM
+`NV_ERR_NO_MEMORY` from `_memdescAllocInternal` when allocations stack.
+June's stack served 66 GiB BF16 (Qwopus baseline) at util 0.7 — so this is
+a **loader/driver regression in the Jul-1 nightly** (suspects: the fork's
+new auto-prefetch weight_utils path, or a GB10 driver carveout the loader
+now hits; `MODELOPT_FORCE_GPU0_GIB=110` exists because GB10 misreports GPU0
+memory). Largest successful load on this nightly: ~25 GiB (quantized).
+**Workaround in use:** `--cpu-offload-gb 45` keeps resident weights under
+the wall (identical bf16 numerics, slow decode — fine for quality-reference
+serves). **Opus TODO:** bisect nightlies or test a newer one; needed for any
+future BF16-reference bench of 30B+ models.
+
+Two ops rules earned the hard way today: (1) after `docker stop vllm-server`,
+WAIT for `free -g` available ≥90 G before serving big (UVM reclaim lags the
+stop by tens of seconds; a 6 s sleep left 47 G and killed a load); (2) any
+big-model download must be disk-gated AND serialized against concurrent
+export/render writers (a 65 G download died at 96%-full and nearly wedged a
+live run).
+
 ## Load-hang RCA (prod, 2026-07-04) — mitigation was upgraded to diagnosis
 
 Evidence from the current container's full log history: compile caches WORK
