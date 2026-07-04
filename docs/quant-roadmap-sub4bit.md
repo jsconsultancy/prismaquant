@@ -9,24 +9,27 @@ presented as fact. Companion: `plan-chunked-probe.md` (probe infra, SHIPPED),
 
 | Artifact | Score (teb full-69) | Notes |
 |---|---|---|
-| prod HybridQuant-NVFP4 (~5.0 bpp, ModelOpt) | **91** | shorts 100/93/93 |
-| PrismaQuant v3.2 @ 4.87 | 88 — rejected | K 88, G 67, J 83, L 88, O 83; shorts 100³ |
-| PrismaQuant v3.2 @ 5.15 (sibling) | 87 — rejected | G/J back to 100, K back to 81, D 67; **L 88 / O 83 AGAIN**; shorts 100/93/100 |
+| prod HybridQuant-NVFP4 (~5.0 bpp, ModelOpt) | **91** (n=1!) | shorts 100/93/93; needs 2 more full runs before any ship verdict |
+| PrismaQuant v3.2 @ 4.87 | 88 / 89 / 88 (3 full runs, **same weights**) | session A: K88 G67 J83 **L88 O83**; session B (2 runs): L/O/G/J all 100, K 73/73 |
+| PrismaQuant v3.2 @ 5.15 (sibling) | 87 | G/J 100, K 81, D 67; L 88 / O 83; shorts 100/93/100 |
 
-**The 3-way lesson (2026-07-04, the most important eval finding of the effort):**
-per-category single-run deltas of 1-2 scenarios are NOISE — G swung 67↔100 and
-K 88↔81 between siblings of the SAME run. Only cross-sibling-consistent deltas
-are signal: **L 88 / O 83 in both → the v3.2 family has a real ~3-4 point
-deficit vs prod concentrated in Toolset Scale + Structured Output.** Because
-it's allocation-independent, the cause is calibration/format/serving-path.
-**Top lead:** prod's MoE is W4A16 (Marlin, fp16 activations); candidates are
-W4A4 NVFP4 (4-bit activations) — activation error plausibly damages long
-structured outputs while short tool calls stay at 100. Isolate with an
-NVFP4A16-variant export (format exists in the registry per the June notes).
-RETRACTED accordingly: "K-Safety wins are a placement property" (27B n=1 +
-35B n=1, and the sibling reverted it). Compressed-tensors bit-stability is
-also NOT absolute (5.15 shorts flipped once) — treat ±1 scenario as universal
-noise floor; per-category gates need ≥2 full runs per candidate.
+**The eval lesson, hardened twice (2026-07-04):** per-category single-run
+deltas of 1-2 scenarios are NOISE — G swung 67↔100, K 88↔81 between siblings.
+We then promoted "L 88 / O 83 consistent across both siblings" to signal and
+hypothesized W4A4 activation error. **That is now REFUTED**: the a16-chase
+accidentally re-benched the byte-identical 4.87 W4A4 artifact (see the A16
+postmortem below) and got **L 100 / O 100 in both full runs** (89/88). So even
+cross-sibling consistency at n=1 each is not signal. Doctrine now:
+- ≥2 full-69 runs per artifact **per serve session** before any per-category claim;
+- the gold-standard noise probe is re-benching identical weights in a fresh
+  serve session — costs one serve + 2 runs, settles model-vs-measurement;
+- suspect **session-level** variance: `--calculate-kv-scales` derives KV scales
+  from early traffic, so numerics can differ per serve session (K went 88 in
+  session A → 73/73 in session B on identical weights — consistent *within* a
+  session, flipped *between* them). TODO: export static kv-scales or calibrate
+  them deterministically, then recheck K.
+RETRACTED earlier: "K-Safety wins are a placement property". Compressed-tensors
+bit-stability is NOT absolute; ±1 scenario is the universal noise floor.
 Probe infra (v23/v24/v25) removed the N×T memory wall: 64×2048 & 128×4096
 probes now run on this box (`PROBE_ACT_HOST_BUFFER/…MEMMAP_MIN_GB/…REPLAY_CHUNK_SAMPLES`).
 
@@ -141,25 +144,32 @@ MiniMax, DSv4, Nemotron-H skeleton). Per-model checklist to reuse everything:
 
 ## 6. Priority queue for Opus (in order — REVISED after the 3-way result)
 
-1. **Chase the L/O systematic deficit** — two-step, and mind the W4A16 flavor trap
-   (Jason, 2026-07-04: "W4A16 is still stuck at a performance wall"):
-   - **Flavor disambiguation first**: the wall applies to INT4/GPTQ-style
-     `wNa16` (256-expert MoE falls off Marlin's fast path). It does NOT apply
-     to W4A16-**NVFP4** — prod itself is ModelOpt `W4A16_NVFP4` via
-     marlin_utils_fp4 and is the fastest measured config on this box
-     (92 tok/s). The Jul-1 nightly has W4A16-FP4 refs in BOTH the ct linear
-     and ct MoE schemes. Verify at serve time which kernel engages (startup
-     log: MARLIN NvFp4 backend line); do not assume.
-   - **Step A (quality diagnostic, speed irrelevant)**: export 4.87
-     layer_config with NVFP4→NVFP4A16 (`format_registry.py` act_bits=None
-     variant; flip exportable_to_vllm if gated) via the sibling template;
-     bench 2× full-69. L/O recovery ⇒ activation precision confirmed as cause.
-   - **Step B (ship path if confirmed)**: prefer **FP8_DYNAMIC on the
-     implicated layer classes** inside an otherwise-W4A4 allocation
-     (FlashInfer FP8 GEMM is native+fast here — no wall risk, already in
-     FORMATS) — or full NVFP4A16 IF Step A's artifact demonstrably serves at
-     prod-class speed. Never ship a W4A16 flavor without a measured tok/s
-     gate ≥ prod−10%.
+1. **L/O chase — EXECUTED 2026-07-04; read the A16 postmortem section.** Net:
+   L/O deficit was noise (refuted by byte-identical re-bench); the REAL gap vs
+   prod is **decode speed** — W4A4 FlashInfer-Cutlass serves at 53 tok/s conc1
+   vs prod's Marlin W4A16 ~92. Standing work items that came out of it:
+   - **Chase-2 (launched 2026-07-04, `~/bench/marlin-a16-chase.sh`)**: serve
+     the existing 4.87 artifact with nvfp4 kernels pinned to Marlin
+     (numerically W4A16, prod's kernel class — knobs in the postmortem).
+     Ship gate: tok/s ≥ prod−10% AND 2×full-69 within noise of prod.
+   - **Re-baseline prod**: prod's 91 is n=1. Run 2 more full-69 against live
+     prod (port 8082, no exclusive GPU needed) before ANY ship verdict.
+   - **Real NVFP4A16 export is a pipeline gap** (a16-chase silently produced
+     W4A4): `layer_config.py:32 canonicalize_format` maps `nv_fp/bits=4 →
+     "NVFP4"` without reading `act_bits` — the a16 transform was discarded at
+     recache, export, and config emission. Fixing it properly means threading
+     an `"NVFP4A16"` fmt through export_native_compressed.py: FORMAT_SCHEME
+     (~:6477, scheme = NVFP4_SCHEME minus `input_activations`), the 2D and
+     packed-MoE emit paths (~:4192/:4495 — same tensors, skip
+     `input_global_scale`), joint-global + cache-candidate sites
+     (`fmt == "NVFP4"` at ~:965, :1291, :5577, :5602, :5618, :5920, :6061,
+     :6107 → family-set membership), and the vLLM side needs a ct
+     W4A16-NVFP4 scheme the Jul-1 nightly DOES NOT HAVE (see postmortem) —
+     so this is only worth doing if chase-2's env-pin route is rejected as a
+     ship config, or via `vllm_patches/` backport of upstream's scheme.
+   - **FP8_DYNAMIC-mixed fallback** stands if chase-2 fails both gates:
+     FP8_DYNAMIC on the former-NVFP4 layer classes (FlashInfer FP8 GEMM is
+     native+fast here), at a bpp cost.
 2. Make per-category verdicts statistical: 2× full-69 per candidate in
    `postquant`/sibling scripts (cheap now), gate on consistent deltas only.
 3. Wire agentic scoring into frontier selection (§2.6) + coding eval (§3).
@@ -170,19 +180,52 @@ MiniMax, DSv4, Nemotron-H skeleton). Per-model checklist to reuse everything:
 6. KVarN handover list (other repo) — G1 long-context matrix pairs with any
    promoted artifact.
 
-## Prod-vs-PrismaQuant: what prod actually does "right" (2026-07-04 synthesis)
+## A16-chase postmortem (2026-07-04) — what actually happened, and the knobs it found
+
+The chase was designed as an activation-precision A/B (export the 4.87
+allocation as NVFP4A16, bench 2×). It silently didn't happen: the exporter
+discarded `act_bits=16` (`layer_config.py:32`) and re-produced the SAME W4A4
+artifact — verified byte-identical (tail sha256 of shards 1/3/5; only the
+shard-1 header's embedded recipe path differs). What we got instead was more
+valuable: **a byte-identical re-bench in a fresh serve session scored 89/88
+with L/O/G/J at 100 in both runs** — refuting the L/O-deficit signal — plus
+the first candidate decode datum: **53.0 tok/s conc1 / 132 agg conc4** on the
+FlashInfer-Cutlass W4A4 path (vs prod Marlin W4A16 ~92). Quality is already
+prod-class within noise; **speed is the ship blocker.**
+
+Serving-stack facts established (Jul-1 eugr nightly, verified in-image):
+- ct scheme inventory has **NO W4A16-NVFP4**: linear = `w4a4_nvfp4`,
+  `w4a4_mxfp4`, `wNa16` (INT trap); MoE = `w4a4_nvfp4`, `wna16(_marlin)`,
+  `w4a16_flydsl`, fp8/int8 variants. Prod gets W4A16-NVFP4 only via the
+  **modelopt** config path. (An earlier line in this doc claiming ct had
+  W4A16-FP4 refs was wrong.)
+- BUT Marlin execution is reachable for ct-W4A4 artifacts by kernel pinning
+  (Marlin dequants weights to bf16 and ignores act-quant → numerically W4A16):
+  - Linear: `VLLM_DISABLED_KERNELS=FlashInferCuteDslNvFp4LinearKernel,`
+    `FlashInferCutlassNvFp4LinearKernel,CutlassNvFp4LinearKernel` — Marlin is
+    4th in `_POSSIBLE_NVFP4_KERNELS[CUDA]` (kernels/linear/__init__.py:407).
+  - MoE: `VLLM_TEST_FORCE_FP8_MARLIN=1` forces the nvfp4 MoE oracle to MARLIN
+    (fused_moe/oracle/nvfp4.py); in THIS fork fp8 paths do not read that env,
+    so FP8_DYNAMIC layers keep Cutlass FP8.
+  - Do NOT use `--moe-backend marlin` / `--linear-backend marlin`: global,
+    breaks the unquantized BF16 MTP drafter (same failure as flashinfer_b12x)
+    and FP8 kernel selection respectively.
+  - `use_a16` linear autoroute exists (`init_nvfp4_linear_kernel`, :881) but
+    only engages for weight-only schemes, which ct can't express for fp4 here.
+
+## Prod-vs-PrismaQuant: what prod actually does "right" (2026-07-04 synthesis, REVISED after postmortem)
 
 Not calibration sophistication — ModelOpt's recipe is blunt (uniform W4A16 MoE
-+ FP8 linears; no Fisher, no measured selection). Its edge is ONE conservative
-format-class choice: **it never quantizes MoE activations** (W4A16), and the
-allocation-independent L/O deficit in our W4A4 family points at exactly that
-discriminator. Prod also pays for it: ~0.15-0.3 bpp larger, K Safety 81,
-±1-scenario nondeterminism (Marlin atomics), TC-42/TC-60 safety criticals.
-"Prod is luck" is half-right: it flipped no coins, it just declined the one
-risky bet (act4) we took. If the A16 A/B confirms, PrismaQuant placement +
-act16 formats should strictly dominate ModelOpt (same conservatism where it
-matters + provably better weight placement + smaller + bit-stable) — that is
-the hypothesis under test, not an assertion.
++ FP8 linears; no Fisher, no measured selection). The earlier claim that its
+act16 conservatism bought QUALITY died with the L/O refutation: on quality,
+candidates are within noise of prod (91 n=1 vs 88/89/88). Prod's measured edge
+is **decode speed** — Marlin W4A16 ~92 tok/s vs our W4A4 FlashInfer 53 — i.e.
+a serving-path property of the format class, not placement or calibration.
+Prod still pays: ~0.15-0.3 bpp larger, session-variant K (like us), TC-42/
+TC-60 safety criticals. If chase-2 shows our artifact at Marlin-class speed
+with quality intact, PrismaQuant placement + Marlin execution dominates
+ModelOpt (speed parity + smaller + better-audited); if not, prod keeps the
+speed crown and FP8_DYNAMIC-mixed is the fallback lane.
 
 **PrismaAURA comparison status:** no AURA Qwen3.6-35B-A3B exists (checked
 2026-07-04: rdtand ships only the 27B — beaten in June, 94/93, layer-verified
