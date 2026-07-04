@@ -213,19 +213,59 @@ Serving-stack facts established (Jul-1 eugr nightly, verified in-image):
   - `use_a16` linear autoroute exists (`init_nvfp4_linear_kernel`, :881) but
     only engages for weight-only schemes, which ct can't express for fp4 here.
 
+### The 92-vs-53 gap RESOLVED (2026-07-04, same day): active-path bytes, not kernels
+
+Chase-2's Marlin pin decoded at **54.9 tok/s — statistically identical to
+FlashInfer's 53.0**. Kernel-invariance was the tell that the bottleneck is
+memory, and prod's 92 is real (provenance verified: Jul-3 probes
+`marlin-kvscales` 91.9, `prod-fixed` 87.9, `b12x-nomtp` 77.2 conc1, same
+probe.sh). The cause is the ALLOCATION SHAPE, measured from safetensors
+headers (`active_bytes.py` method — stored bytes, so packed fp4/fp8/scales
+counted true):
+
+| per decoded token | prod | v32 candidate |
+|---|---|---|
+| always-active (attn/dense/norm) | 0.75 GiB | **3.07 GiB** (BF16) |
+| embed+lm_head | 0.27 GiB (quantized) | 1.89 GiB (BF16) |
+| experts × 8/256 | 0.31 GiB | 0.53 GiB |
+| **bytes/token** | **1.33 GiB** | **4.54 GiB** |
+| BW ceiling @~210 GB/s | ~158 tok/s | ~46 tok/s |
+| measured (MTP on) | 88-92 | 53-55 |
+
+**Also corrects the size story, in prod's favor:** true stored bytes are
+prod **12.5 GiB** vs candidate **23.4 GiB**. The "prod pays ~0.15-0.3 bpp"
+claim was wrong on both sides — allocator "4.87 bpp achieved" is internal
+accounting over targeted layers, while prod's true storage is ~3.1 bpp
+equivalent. Prod currently dominates on speed AND memory; we tie on quality.
+
+**The allocator gap this exposes (top new work item):** PrismaQuant optimizes
+quality per STORED bit with no concept of read frequency. On a MoE,
+always-active layers are read EVERY token (256/8 = 32× an expert's
+amortized rate), yet the allocator parked BF16 exactly there. Fix: price
+each layer's bits by activation frequency (a per-token-byte budget or a
+second constraint), or cheaply approximate with a format floor. **Immediate
+ratchet move (uses cached probe/cost, no new pipeline run):** pin all
+non-expert layers to ≤FP8 (attn/dense/embed/lm_head; NVFP4A16 once servable),
+re-run allocator+recache+export only, and re-bench. Target always-active
+≤1 GiB → ~1.6 GiB/token → prod-class decode with PrismaQuant expert placement.
+
 ## Prod-vs-PrismaQuant: what prod actually does "right" (2026-07-04 synthesis, REVISED after postmortem)
 
 Not calibration sophistication — ModelOpt's recipe is blunt (uniform W4A16 MoE
 + FP8 linears; no Fisher, no measured selection). The earlier claim that its
 act16 conservatism bought QUALITY died with the L/O refutation: on quality,
-candidates are within noise of prod (91 n=1 vs 88/89/88). Prod's measured edge
-is **decode speed** — Marlin W4A16 ~92 tok/s vs our W4A4 FlashInfer 53 — i.e.
-a serving-path property of the format class, not placement or calibration.
-Prod still pays: ~0.15-0.3 bpp larger, session-variant K (like us), TC-42/
-TC-60 safety criticals. If chase-2 shows our artifact at Marlin-class speed
-with quality intact, PrismaQuant placement + Marlin execution dominates
-ModelOpt (speed parity + smaller + better-audited); if not, prod keeps the
-speed crown and FP8_DYNAMIC-mixed is the fallback lane.
+candidates are within noise of prod (91 n=1 vs 88/89/88). Prod's real,
+measured edge is that its blunt uniformity **quantizes the always-active
+path** (attn/dense/embed/lm_head all fp8/fp4) — which on a memory-bound MoE
+buys BOTH decode speed (1.33 vs 4.54 GiB/token → 92 vs 54 tok/s) AND storage
+(12.5 vs 23.4 GiB). See "92-vs-53 RESOLVED" above. "Prod is luck" is now
+precisely false: uniform low-bit everywhere is accidentally the right
+active-bytes policy; our Fisher-guided BF16 protection was placed exactly
+where decode pays 32× the amortized expert rate. Prod still loses on: K
+session variance (like us), TC-42/TC-60 criticals, no audit trail. The path
+to dominance is unchanged in kind but relocated: keep PrismaQuant placement
+WITHIN the experts, force the always-active path to ≤FP8, re-bench. Quality
+risk of that squeeze is the open question the next ratchet iteration answers.
 
 **PrismaAURA comparison status:** no AURA Qwen3.6-35B-A3B exists (checked
 2026-07-04: rdtand ships only the 27B — beaten in June, 94/93, layer-verified
