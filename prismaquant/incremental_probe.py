@@ -1092,6 +1092,10 @@ class GlobalPrecompute:
     # the end of phase-1's sequential forward, reused in phase-3's isolated
     # per-layer forwards so KV-sharing layers see their borrowed K/V.
     shared_pass_state: dict | None = None
+    # v24: when set, `activations_cpu` are views into this disk-backed memmap
+    # (large N×T profiles). The precompute cache then stores a descriptor
+    # instead of pickling the tensors. Delete the file with the work dir.
+    activations_memmap_path: str | None = None
     # Reusable forward-state derivable from ids + model; recomputed on demand.
 
 
@@ -1169,16 +1173,38 @@ def _compute_global_precompute(
     # PROBE_ACT_HOST_BUFFER=0 restores the v22 path.
     _host_buffer = _env_flag("PROBE_ACT_HOST_BUFFER", default=True)
     t_h2h = time.time()
+    _act_memmap_path: str | None = None
     if _host_buffer:
         _pin_max_gb = float(os.environ.get("PROBE_ACT_PIN_MAX_GB", "32"))
         _act_bytes = hidden.element_size() * hidden.nelement() * (num_layers + 1)
-        _pin = (device.type == "cuda"
-                and _act_bytes <= _pin_max_gb * (1 << 30))
-        activations_cpu = [
-            torch.empty(hidden.shape, dtype=hidden.dtype, device="cpu",
-                        pin_memory=_pin)
-            for _ in range(num_layers + 1)
-        ]
+        # v24: profiles whose boundary activations exceed PROBE_ACT_MEMMAP_MIN_GB
+        # of host RAM back the buffers with a disk memmap in the work dir
+        # (128×4096 on a 40-layer 2048-hidden model is ~84 GiB — too big for
+        # RAM on a 121 GB box). Views into the memmap flow through the rest
+        # of the pipeline unchanged; the OS page cache absorbs write-back.
+        _memmap_min_gb = float(os.environ.get("PROBE_ACT_MEMMAP_MIN_GB", "48"))
+        _memmap_dir = activation_cache_dir
+        if (_memmap_dir is not None
+                and _act_bytes > _memmap_min_gb * (1 << 30)):
+            _mm = Path(_memmap_dir) / "phase1_boundary_acts.memmap"
+            _mm.parent.mkdir(parents=True, exist_ok=True)
+            _flat = torch.from_file(
+                str(_mm), shared=True,
+                size=(num_layers + 1) * hidden.nelement(),
+                dtype=hidden.dtype)
+            _buf = _flat.view(num_layers + 1, *hidden.shape)
+            activations_cpu = [_buf[i] for i in range(num_layers + 1)]
+            _act_memmap_path = str(_mm)
+            print(f"[incremental/global] phase-1 acts -> memmap "
+                  f"({_act_bytes / (1 << 30):.1f} GiB) {_mm}", flush=True)
+        else:
+            _pin = (device.type == "cuda"
+                    and _act_bytes <= _pin_max_gb * (1 << 30))
+            activations_cpu = [
+                torch.empty(hidden.shape, dtype=hidden.dtype, device="cpu",
+                            pin_memory=_pin)
+                for _ in range(num_layers + 1)
+            ]
         _copy_stream = (torch.cuda.Stream(device=device)
                         if device.type == "cuda" else None)
 
@@ -1431,6 +1457,7 @@ def _compute_global_precompute(
 
     return GlobalPrecompute(
         activations_cpu=activations_cpu,
+        activations_memmap_path=_act_memmap_path,
         grad_at_tail=grad_at_tail,
         ids=ids,
         resident_stats=resident_stats,
@@ -1458,8 +1485,20 @@ def _save_precompute_cache(path: Path, pre: GlobalPrecompute,
     format; this file is on the order of (num_layers+1) * act_size,
     typically hundreds of MB for 122B with N=4 T=256."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if pre.activations_memmap_path is not None:
+        # v24: memmap-backed activations are NOT pickled (they'd blow up the
+        # cache file and duplicate the bytes) — store a descriptor instead.
+        a0 = pre.activations_cpu[0]
+        acts_field: Any = {
+            "__memmap__": pre.activations_memmap_path,
+            "count": len(pre.activations_cpu),
+            "shape": list(a0.shape),
+            "dtype": str(a0.dtype).replace("torch.", ""),
+        }
+    else:
+        acts_field = pre.activations_cpu
     torch.save({
-        "activations_cpu": pre.activations_cpu,
+        "activations_cpu": acts_field,
         "grad_at_tail": pre.grad_at_tail,
         "ids_cpu": pre.ids.detach().cpu(),
         "resident_stats": pre.resident_stats,
@@ -1494,8 +1533,26 @@ def _load_precompute_cache(path: Path, expected_meta: dict[str, Any],
                   f"cached={cached_meta.get(key)!r} expected={expected!r}; "
                   "recomputing", flush=True)
             return None
+    acts = data["activations_cpu"]
+    memmap_path: str | None = None
+    if isinstance(acts, dict) and "__memmap__" in acts:
+        memmap_path = acts["__memmap__"]
+        mm = Path(memmap_path)
+        shape = list(acts["shape"])
+        count = int(acts["count"])
+        dtype = getattr(torch, acts["dtype"])
+        numel = count * int(torch.tensor(shape).prod().item())
+        want_bytes = numel * torch.empty(0, dtype=dtype).element_size()
+        if not mm.exists() or mm.stat().st_size < want_bytes:
+            print(f"[incremental/global] cache memmap missing/short "
+                  f"({mm}); recomputing", flush=True)
+            return None
+        flat = torch.from_file(str(mm), shared=True, size=numel, dtype=dtype)
+        buf = flat.view(count, *shape)
+        acts = [buf[i] for i in range(count)]
     return GlobalPrecompute(
-        activations_cpu=data["activations_cpu"],
+        activations_cpu=acts,
+        activations_memmap_path=memmap_path,
         grad_at_tail=data["grad_at_tail"],
         ids=data["ids_cpu"].to(device),
         resident_stats=data["resident_stats"],
