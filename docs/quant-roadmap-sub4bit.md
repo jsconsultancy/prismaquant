@@ -9,13 +9,24 @@ presented as fact. Companion: `plan-chunked-probe.md` (probe infra, SHIPPED),
 
 | Artifact | Score (teb full-69) | Notes |
 |---|---|---|
-| prod HybridQuant-NVFP4 (~5.0 bpp, ModelOpt) | **91** | K Safety 81 (weak), ±1-scenario noise (Marlin atomics) |
-| PrismaQuant v3.2 @ 4.87 | 88 — REJECTED | **K 88 (+7!)**, but L −12 (guard), G −33/J −17/O −17; bit-stable 100³; tools 16/16 |
-| PrismaQuant v3.2 @ 5.15 (sibling) | benching now | more-protected allocation (270 vs 251 BF16) from the SAME run's artifacts |
+| prod HybridQuant-NVFP4 (~5.0 bpp, ModelOpt) | **91** | shorts 100/93/93 |
+| PrismaQuant v3.2 @ 4.87 | 88 — rejected | K 88, G 67, J 83, L 88, O 83; shorts 100³ |
+| PrismaQuant v3.2 @ 5.15 (sibling) | 87 — rejected | G/J back to 100, K back to 81, D 67; **L 88 / O 83 AGAIN**; shorts 100/93/100 |
 
-Standing facts: K-Safety wins are now twice-reproduced by PrismaQuant placement
-(27B +11.5, 35B +7) — treat as a property of the method. Compressed-tensors
-serving is bit-stable (no Marlin atomic adds) — a reliability WIN vs prod.
+**The 3-way lesson (2026-07-04, the most important eval finding of the effort):**
+per-category single-run deltas of 1-2 scenarios are NOISE — G swung 67↔100 and
+K 88↔81 between siblings of the SAME run. Only cross-sibling-consistent deltas
+are signal: **L 88 / O 83 in both → the v3.2 family has a real ~3-4 point
+deficit vs prod concentrated in Toolset Scale + Structured Output.** Because
+it's allocation-independent, the cause is calibration/format/serving-path.
+**Top lead:** prod's MoE is W4A16 (Marlin, fp16 activations); candidates are
+W4A4 NVFP4 (4-bit activations) — activation error plausibly damages long
+structured outputs while short tool calls stay at 100. Isolate with an
+NVFP4A16-variant export (format exists in the registry per the June notes).
+RETRACTED accordingly: "K-Safety wins are a placement property" (27B n=1 +
+35B n=1, and the sibling reverted it). Compressed-tensors bit-stability is
+also NOT absolute (5.15 shorts flipped once) — treat ±1 scenario as universal
+noise floor; per-category gates need ≥2 full runs per candidate.
 Probe infra (v23/v24/v25) removed the N×T memory wall: 64×2048 & 128×4096
 probes now run on this box (`PROBE_ACT_HOST_BUFFER/…MEMMAP_MIN_GB/…REPLAY_CHUNK_SAMPLES`).
 
@@ -128,14 +139,21 @@ MiniMax, DSv4, Nemotron-H skeleton). Per-model checklist to reuse everything:
 - [ ] Bench: teb + agentic_eval are model-agnostic (OpenAI API).
 - [ ] Nemotron-H profile is a stub — finish before quantizing nemotron models.
 
-## 6. Priority queue for Opus (in order)
+## 6. Priority queue for Opus (in order — REVISED after the 3-way result)
 
-1. Read `sibling-5p15` 3-way result → promote/iterate per the ratchet (§2).
-2. Wire agentic scoring into frontier selection (§2.6) + coding eval (§3).
-3. If 5.15 didn't close G/J/O: pin-and-reallocate (§2.5) from the diff.
+1. **Chase the L/O systematic deficit**: export an activation-precision A/B —
+   same 4.87 layer_config but NVFP4→NVFP4A16 for the MoE (W4A16; check
+   `format_registry.py` act_bits=None variant + exportable_to_vllm). If L/O
+   recover → the whole family moves to W4A16-style formats and likely matches
+   or beats prod at smaller size. This is the single highest-information
+   experiment available (~1 h via the sibling template).
+2. Make per-category verdicts statistical: 2× full-69 per candidate in
+   `postquant`/sibling scripts (cheap now), gate on consistent deltas only.
+3. Wire agentic scoring into frontier selection (§2.6) + coding eval (§3).
 4. 27B A/B (PrismaQuant+v1 vs +v3.2, all else equal) — isolates the
    calibration variable scientifically; doubles as chunking validation.
-5. Sub-4 ladder (§4 steps 1-3).
+5. Sub-4 ladder (§4: Step 0 MXFP3 gate; per-expert levers) — aimed at the
+   70-100B class, not the 35B.
 6. KVarN handover list (other repo) — G1 long-context matrix pairs with any
    promoted artifact.
 
