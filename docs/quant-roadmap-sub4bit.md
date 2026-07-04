@@ -2,8 +2,11 @@
 
 Handover doc for the post-July-7 executor (Opus 4.8). Written 2026-07-04 after
 the diverse-v3.2 35B run. Grounded in measured results; nothing speculative is
-presented as fact. Companion: `plan-chunked-probe.md` (probe infra, SHIPPED),
-`beating-quant-baseline-lessons.docx` (27B win), KVarN handover in the KVarN repo.
+presented as fact. Companion: `hybridquant-winning-formula.md` (the prod
+recipe + repeatable ModelOpt workflow + active-bytes pre-flight — the baseline
+every challenger here must beat), `plan-chunked-probe.md` (probe infra,
+SHIPPED), `beating-quant-baseline-lessons.docx` (27B win), KVarN handover in
+the KVarN repo.
 
 ## 1. Where the quant effort stands (2026-07-04)
 
