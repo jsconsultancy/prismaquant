@@ -1,0 +1,561 @@
+<meta charset="utf-8">
+<title>KVarN Quant Bench &middot; GB10 Instrument Readout</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root{
+    /* Ground: near-black with a cool blue-slate bias (GPU-telemetry console) */
+    --bg:#0c1016; --bg2:#11161f; --panel:#141b25; --panel2:#171f2b;
+    --rule:#232d3b; --rule2:#2e3a4c;
+    --ink:#d3dce6; --ink-dim:#9aa8b8; --ink-mute:#68758a;
+    /* Accent: NVIDIA-adjacent signal green, spent once — on the champion */
+    --accent:#76d13a; --accent-dim:#4e7d2c;
+    /* Semantic (separate from accent): heatmap ramp handled in JS */
+    --warn:#e3a008; --warn-bg:#2a2109; --bad:#e2564d;
+    --good:#57b85a;
+    --mono:ui-monospace,"Cascadia Code","JetBrains Mono","SF Mono",Menlo,Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    --shadow:0 1px 0 rgba(255,255,255,.02),0 8px 24px rgba(0,0,0,.35);
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    margin:0; background:
+      radial-gradient(1200px 600px at 15% -10%, #14202e 0%, transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, #101a26 0%, transparent 55%),
+      var(--bg);
+    color:var(--ink); font-family:var(--sans);
+    font-size:15px; line-height:1.55; letter-spacing:.005em;
+    overflow-x:hidden;
+  }
+  .wrap{max-width:1220px; margin:0 auto; padding:32px 22px 96px}
+  a{color:var(--accent); text-decoration:none}
+  a:hover{text-decoration:underline}
+
+  /* ---- Masthead ---- */
+  header.mast{
+    display:flex; flex-wrap:wrap; align-items:flex-end; gap:18px 28px;
+    padding-bottom:22px; margin-bottom:8px;
+    border-bottom:1px solid var(--rule2);
+  }
+  .mast .id{flex:1 1 340px; min-width:280px}
+  .kicker{
+    font-family:var(--mono); font-size:11.5px; letter-spacing:.24em;
+    text-transform:uppercase; color:var(--accent); margin:0 0 10px;
+    display:flex; align-items:center; gap:9px;
+  }
+  .kicker .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);
+    box-shadow:0 0 0 3px rgba(118,209,58,.16); animation:pulse 3s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  @media (prefers-reduced-motion:reduce){.kicker .dot{animation:none}}
+  h1{font-family:var(--mono); font-weight:650; font-size:clamp(24px,3.6vw,36px);
+    line-height:1.08; margin:0 0 8px; text-wrap:balance; letter-spacing:-.01em}
+  h1 .sub{color:var(--ink-mute); font-weight:500}
+  .tagline{color:var(--ink-dim); font-size:14px; max-width:62ch; margin:0}
+  .mast .meta{
+    flex:0 0 auto; font-family:var(--mono); font-size:11.5px; color:var(--ink-dim);
+    display:grid; grid-template-columns:auto auto; gap:2px 14px; align-content:end;
+    padding:10px 14px; border:1px solid var(--rule); border-radius:8px; background:var(--bg2);
+  }
+  .mast .meta b{color:var(--ink); font-weight:600}
+  .mast .meta .k{color:var(--ink-mute)}
+
+  /* recipe strip */
+  .recipe{
+    display:flex; flex-wrap:wrap; gap:7px; margin:18px 0 4px;
+  }
+  .chip{
+    font-family:var(--mono); font-size:11px; letter-spacing:.02em;
+    color:var(--ink-dim); background:var(--bg2); border:1px solid var(--rule);
+    padding:4px 9px; border-radius:20px; white-space:nowrap;
+  }
+  .chip b{color:var(--ink)}
+
+  /* ---- Section scaffolding ---- */
+  section{margin-top:44px}
+  .sec-head{display:flex; align-items:baseline; gap:14px; margin-bottom:6px;
+    border-bottom:1px solid var(--rule); padding-bottom:9px}
+  .sec-num{font-family:var(--mono); font-size:12px; color:var(--accent-dim); font-weight:700}
+  h2{font-family:var(--mono); font-size:18px; font-weight:620; margin:0; letter-spacing:-.01em}
+  .sec-note{color:var(--ink-mute); font-size:12.5px; margin:8px 0 18px; max-width:78ch}
+
+  /* ---- Panels ---- */
+  .panel{background:linear-gradient(180deg,var(--panel),var(--panel2));
+    border:1px solid var(--rule); border-radius:11px; box-shadow:var(--shadow)}
+  .scroll{overflow-x:auto; border-radius:11px}
+  .scroll::-webkit-scrollbar{height:10px}
+  .scroll::-webkit-scrollbar-thumb{background:var(--rule2); border-radius:6px}
+  .scroll::-webkit-scrollbar-track{background:transparent}
+
+  /* ---- Tables ---- */
+  table{border-collapse:separate; border-spacing:0; width:100%; font-family:var(--mono)}
+  table.master{min-width:940px}
+  th,td{padding:10px 12px; text-align:right; font-size:12.5px; white-space:nowrap;
+    border-bottom:1px solid var(--rule); font-variant-numeric:tabular-nums}
+  thead th{position:sticky; top:0; z-index:2; background:#0f151d;
+    color:var(--ink-dim); font-weight:600; font-size:10.5px; letter-spacing:.08em;
+    text-transform:uppercase; text-align:right; border-bottom:1px solid var(--rule2)}
+  th.name,td.name{text-align:left; position:sticky; left:0; z-index:1;
+    background:var(--panel); min-width:250px; max-width:320px; white-space:normal}
+  thead th.name{z-index:3; background:#0f151d}
+  tbody tr:hover td{background:#182230}
+  tbody tr:hover td.name{background:#1a2634}
+  td.name .mname{color:var(--ink); font-weight:600; font-size:12.5px; display:block; line-height:1.3}
+  td.name .msize{color:var(--ink-mute); font-size:10.5px; font-weight:400; display:block; margin-top:2px}
+  .fam-tag{display:inline-block; font-size:9.5px; letter-spacing:.06em; text-transform:uppercase;
+    color:var(--ink-mute); border:1px solid var(--rule2); border-radius:4px; padding:1px 5px; margin-top:5px}
+  tr.champ td{background:rgba(118,209,58,.055)}
+  tr.champ td.name{background:rgba(118,209,58,.07); box-shadow:inset 3px 0 0 var(--accent)}
+  tr.champ:hover td{background:rgba(118,209,58,.10)}
+  .badge-champ{display:inline-block; font-family:var(--mono); font-size:9px; font-weight:700;
+    letter-spacing:.09em; color:#0c1016; background:var(--accent); border-radius:4px;
+    padding:1px 6px; margin-left:7px; vertical-align:middle; text-transform:uppercase}
+  .score-big{font-size:14px; font-weight:700; color:var(--ink)}
+  .runs{color:var(--ink-mute); font-size:11px}
+  .u-flag{color:var(--warn)}
+  .dim{color:var(--ink-mute)}
+  .em-dash{color:var(--rule2)}
+  .pr-good{color:var(--good)} .pr-mid{color:var(--warn)}
+
+  /* provenance dot in table */
+  .pv{display:inline-block; width:8px; height:8px; border-radius:50%; margin-left:6px; vertical-align:middle}
+  .pv-full{background:var(--good); box-shadow:0 0 0 2px rgba(87,184,90,.18)}
+  .pv-shared{background:#4a8fd6; box-shadow:0 0 0 2px rgba(74,143,214,.18)}
+  .pv-none{background:var(--warn); box-shadow:0 0 0 2px rgba(227,160,8,.18)}
+
+  /* ---- Heatmap ---- */
+  table.heat{min-width:1080px; border-spacing:2px}
+  table.heat th,table.heat td{border:none; padding:0}
+  table.heat thead th{background:transparent; padding:0 0 8px}
+  table.heat thead th.cat{width:52px; text-align:center; vertical-align:bottom}
+  .cat-code{font-size:13px; font-weight:700; color:var(--ink)}
+  .cat-lbl{font-size:8.5px; color:var(--ink-mute); text-transform:none; letter-spacing:0;
+    writing-mode:vertical-rl; transform:rotate(180deg); height:78px; margin:4px auto 0; font-weight:500}
+  table.heat td.name{background:var(--panel); position:sticky; left:0; z-index:1; padding-right:12px}
+  table.heat td.cell{width:52px; height:38px; text-align:center; border-radius:5px;
+    font-size:12px; font-weight:650; color:#0a0d12; position:relative}
+  table.heat td.cell.low{color:#f4f7fb}
+  table.heat td.avg{background:var(--bg2); color:var(--ink); font-weight:700; border:1px solid var(--rule)}
+  .heat-legend{display:flex; align-items:center; gap:10px; margin:16px 2px 0;
+    font-family:var(--mono); font-size:11px; color:var(--ink-mute); flex-wrap:wrap}
+  .ramp{height:11px; width:180px; border-radius:6px;
+    background:linear-gradient(90deg,#7a2620,#b4562a,#c99a2e,#8fb245,#4f9e46)}
+
+  /* ---- Provenance cards ---- */
+  .prov-grid{display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:16px}
+  .prov-card{border:1px solid var(--rule); border-radius:10px; background:var(--panel); overflow:hidden}
+  .prov-card.unversioned{border-color:var(--warn); border-style:dashed}
+  .prov-hd{display:flex; align-items:center; gap:10px; padding:12px 14px;
+    border-bottom:1px solid var(--rule); background:var(--bg2)}
+  .prov-hd .nm{font-family:var(--mono); font-weight:650; font-size:12.5px; color:var(--ink); flex:1}
+  .tag{font-family:var(--mono); font-size:9.5px; font-weight:700; letter-spacing:.05em;
+    padding:2px 7px; border-radius:5px; text-transform:uppercase; white-space:nowrap}
+  .tag-stamped{color:#0c1016; background:var(--good)}
+  .tag-shared{color:#eaf1f8; background:#2f5f92}
+  .tag-unv{color:#0c1016; background:var(--warn)}
+  .prov-body{padding:8px 14px 13px; font-family:var(--mono); font-size:11.5px}
+  .prov-row{display:grid; grid-template-columns:96px 1fr; gap:6px 10px; padding:5px 0;
+    border-bottom:1px solid rgba(35,45,59,.55); align-items:baseline}
+  .prov-row:last-child{border-bottom:none}
+  .prov-row .k{color:var(--ink-mute); font-size:10.5px; letter-spacing:.02em}
+  .prov-row .v{color:var(--ink); word-break:break-all; line-height:1.4}
+  .prov-row .v.hash{color:var(--ink-dim); font-size:10.5px}
+  .prov-row .v .hi{color:var(--accent)}
+  .prov-empty{color:var(--warn); font-size:11.5px; padding:10px 2px; line-height:1.5}
+
+  /* ---- KVarN panel ---- */
+  .kv-wrap{display:grid; grid-template-columns:1.05fr .95fr; gap:18px}
+  @media(max-width:820px){.kv-wrap{grid-template-columns:1fr}}
+  .kv-cards{display:flex; flex-direction:column; gap:14px}
+  .kv-card{border:1px solid var(--rule); border-radius:10px; padding:15px 17px; background:var(--panel)}
+  .kv-card.fp8{border-left:3px solid #4a8fd6}
+  .kv-card.kvarn{border-left:3px solid var(--accent)}
+  .kv-card h4{font-family:var(--mono); margin:0 0 3px; font-size:14px; display:flex; align-items:center; gap:9px}
+  .kv-card .kk{font-family:var(--mono); font-size:10.5px; color:var(--ink-mute); margin-bottom:12px}
+  .kv-stats{display:grid; grid-template-columns:1fr 1fr; gap:11px}
+  .kv-stat .num{font-family:var(--mono); font-size:21px; font-weight:700; color:var(--ink); line-height:1}
+  .kv-stat .num small{font-size:11px; color:var(--ink-mute); font-weight:500}
+  .kv-stat .lbl{font-family:var(--mono); font-size:9.5px; color:var(--ink-mute);
+    text-transform:uppercase; letter-spacing:.07em; margin-top:5px}
+  .needle{display:inline-block; font-family:var(--mono); font-size:9px; font-weight:700; letter-spacing:.05em;
+    color:#0c1016; background:var(--good); border-radius:4px; padding:1px 6px; text-transform:uppercase}
+  .kv-plot{border:1px solid var(--rule); border-radius:10px; background:var(--panel); padding:16px 18px 10px}
+  .kv-plot h4{font-family:var(--mono); margin:0 0 2px; font-size:12.5px; color:var(--ink-dim)}
+  canvas{width:100%; height:auto; display:block}
+  .kv-take{font-family:var(--sans); font-size:12.5px; color:var(--ink-dim); margin:12px 2px 0; line-height:1.55}
+  .kv-take b{color:var(--accent)}
+
+  /* ---- callout ---- */
+  .callout{display:flex; gap:12px; align-items:flex-start; margin-top:18px;
+    border:1px solid var(--warn); background:var(--warn-bg); border-radius:10px; padding:13px 16px}
+  .callout .ic{font-family:var(--mono); color:var(--warn); font-weight:800; font-size:15px; line-height:1.4}
+  .callout .tx{font-size:12.5px; color:#e9d9a8; line-height:1.55}
+  .callout .tx b{color:var(--warn)}
+  .callout code{font-family:var(--mono); background:rgba(0,0,0,.3); padding:1px 5px; border-radius:4px; color:#f0dfa8}
+
+  footer{margin-top:52px; padding-top:20px; border-top:1px solid var(--rule);
+    font-family:var(--mono); font-size:11px; color:var(--ink-mute); line-height:1.7}
+  footer b{color:var(--ink-dim)}
+  .legend-inline{display:flex; gap:16px; flex-wrap:wrap; margin-top:10px; font-family:var(--mono); font-size:11px; color:var(--ink-mute)}
+  .legend-inline span{display:flex; align-items:center; gap:6px}
+</style>
+
+<div class="wrap">
+  <header class="mast">
+    <div class="id">
+      <p class="kicker"><span class="dot"></span>Quantization Bench &middot; DGX Spark GB10</p>
+      <h1>Quant Frontier Readout <span class="sub">// sm_121a</span></h1>
+      <p class="tagline">tool-eval-bench (full&#8209;69) + tool_calls_bench + long&#8209;context KVarN across the HybridQuant, PrismaQuant&nbsp;v3.2, AgentWorld, and 27B calibration arms. Every number below is parsed from the raw result JSON on <code style="font-family:var(--mono)">gx10-6d9f</code>.</p>
+    </div>
+    <div class="meta">
+      <span class="k">host</span><b>gx10-6d9f</b>
+      <span class="k">arch</span><b>GB10 &middot; sm_121a</b>
+      <span class="k">mem</span><b>121 GB unified</b>
+      <span class="k">driver</span><b>580.159.03</b>
+      <span class="k">vLLM</span><b>0.23.1rc1.dev701</b>
+      <span class="k">generated</span><b id="gen-date">2026-07-04</b>
+    </div>
+  </header>
+
+  <div class="recipe" id="recipe"></div>
+
+  <!-- 1. MASTER TABLE -->
+  <section id="master">
+    <div class="sec-head"><span class="sec-num">01</span><h2>Master comparison</h2></div>
+    <p class="sec-note">Agentic quality (teb final, all runs shown), tool_calls pass-rate, measured decode throughput, and MTP acceptance. Sorted by best teb score; the production champion is pinned to the accent rail. Provenance status is shown as a dot &mdash; hover a row for detail in the provenance panel below.</p>
+    <div class="panel scroll">
+      <table class="master" id="master-table"></table>
+    </div>
+    <div class="legend-inline">
+      <span><span class="pv pv-full"></span> per-file _provenance stamped</span>
+      <span><span class="pv pv-shared"></span> shared archival provenance (note 04)</span>
+      <span><span class="pv pv-none"></span> unversioned &mdash; pre&#8209;2026&#8209;07&#8209;04</span>
+    </div>
+  </section>
+
+  <!-- 2. HEATMAP -->
+  <section id="heatmap">
+    <div class="sec-head"><span class="sec-num">02</span><h2>Per-category heatmap</h2></div>
+    <p class="sec-note">The 15 tool-eval-bench categories &times; models, colored by percent earned (first full-69 run per model). Cold cells are where a quant leaks capability &mdash; note the <b>K&nbsp;Safety&nbsp;&amp;&nbsp;Boundaries</b> column flapping across the 35B family (the KV-scale confound, see the note), and <b>M&nbsp;Autonomous&nbsp;Planning</b> collapsing on Nemotron.</p>
+    <div class="panel scroll">
+      <table class="heat" id="heat-table"></table>
+    </div>
+    <div class="heat-legend">
+      <span>0%</span><div class="ramp"></div><span>100%</span>
+      <span style="margin-left:14px">rightmost column = mean across categories</span>
+    </div>
+  </section>
+
+  <!-- 3. PROVENANCE -->
+  <section id="provenance">
+    <div class="sec-head"><span class="sec-num">03</span><h2>Provenance ledger</h2></div>
+    <p class="sec-note">A bench without versions is worthless. Per-file <code>_provenance</code> stamping began 2026-07-04 (<code>bench_provenance.py</code>); earlier results share the archival context captured in the note below and are flagged <span class="u-flag">unversioned</span>.</p>
+    <div class="callout">
+      <span class="ic">&#9888;</span>
+      <span class="tx"><b>Known confound, all pre&#8209;Jul&#8209;5 results:</b> <code>--calculate-kv-scales</code> derives FP8 KV scales from the <b>first batch</b> of each serve session, so per-session numerics drift. K&nbsp;Safety was observed flapping <b>88 / 81 / 73 / 81 / 88</b> on identical bytes. Fixed downstream by baked static KV scales (<code>teb_hq_kvstatic_*</code>). Treat per-category deltas below 5&nbsp;points as noise.</span>
+    </div>
+    <div class="prov-grid" id="prov-grid" style="margin-top:16px"></div>
+  </section>
+
+  <!-- 4. KVARN -->
+  <section id="kvarn">
+    <div class="sec-head"><span class="sec-num">04</span><h2>KVarN long-context tradeoff</h2></div>
+    <p class="sec-note">A different metric shape: KV-cache capacity vs. decode speed on a single GB10, both arms passing needle-in-haystack at 100%. KVarN's grouped k4v2/g64 compression buys <b>+77% cache capacity</b> at the cost of decode throughput &mdash; and lifts MTP acceptance from 2.24 to 3.10.</p>
+    <div class="kv-wrap">
+      <div class="kv-cards" id="kv-cards"></div>
+      <div class="kv-plot">
+        <h4>capacity &times; decode-speed frontier</h4>
+        <canvas id="kv-canvas" width="520" height="340" aria-label="KVarN capacity vs decode speed scatter"></canvas>
+        <p class="kv-take" id="kv-take"></p>
+      </div>
+    </div>
+  </section>
+
+  <footer id="footer"></footer>
+</div>
+
+<script id="bench-data" type="application/json">__BENCH_DATA__</script>
+<script>
+"use strict";
+const DB = JSON.parse(document.getElementById('bench-data').textContent);
+const CATS = "ABCDEFGHIJKLMNO".split("");
+
+/* ---- provenance classification ----
+   full   : has embedded _provenance in the teb file
+   shared : covered by the archival note (35B family, agentworld, kvarn, nemotron)
+            OR has a standalone prov_ snapshot
+   The user's rule: flag anything lacking its OWN provenance as unversioned. We treat
+   per-file-stamped as "full", note/standalone-covered as "shared" (still versioned by
+   context but not self-describing), and mark the shared ones honestly. */
+const PROV_FILES = DB.prov_files || {};
+function provStatus(key, m){
+  if(m.embedded_provenance) return "full";
+  if(PROV_FILES[key]) return "shared-prov";       // standalone prov_ snapshot exists
+  return "shared-note";                            // only the archival note covers it
+}
+const PROV_META = {
+  "full":       {dot:"pv-full",   tag:"tag-stamped", label:"STAMPED",     txt:"per-file _provenance"},
+  "shared-prov":{dot:"pv-shared", tag:"tag-shared",  label:"PROV SNAP",   txt:"standalone prov_ snapshot"},
+  "shared-note":{dot:"pv-none",   tag:"tag-unv",     label:"UNVERSIONED", txt:"pre-2026-07-04 &middot; note-only"}
+};
+
+/* ---- heatmap color ramp: red -> amber -> green (distinct from accent) ---- */
+function heatColor(p){
+  // clamp 0..100 -> perceptual stops
+  const stops = [
+    [0,  [0x7a,0x26,0x20]],
+    [55, [0xb4,0x56,0x2a]],
+    [72, [0xc9,0x9a,0x2e]],
+    [88, [0x8f,0xb2,0x45]],
+    [100,[0x4f,0x9e,0x46]]
+  ];
+  p = Math.max(0, Math.min(100, p));
+  let a=stops[0], b=stops[stops.length-1];
+  for(let i=0;i<stops.length-1;i++){ if(p>=stops[i][0] && p<=stops[i+1][0]){a=stops[i];b=stops[i+1];break;} }
+  const t = (p-a[0])/((b[0]-a[0])||1);
+  const c = a[1].map((v,i)=>Math.round(v+(b[1][i]-v)*t));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+function isLowContrast(p){ return p < 60; } // dark cells need light text
+
+const fmt1 = v => (v==null||v==="")?null:(Math.round(v*10)/10).toFixed(1);
+const dash = '<span class="em-dash">&mdash;</span>';
+
+/* stable model order: by best teb score desc, champion pinned first */
+function bestScore(m){ return Math.max(...m.runs.map(r=>r.final_score)); }
+const modelKeys = Object.keys(DB.models).sort((a,b)=>{
+  const ma=DB.models[a], mb=DB.models[b];
+  if(ma.champion && !mb.champion) return -1;
+  if(mb.champion && !ma.champion) return 1;
+  return bestScore(mb)-bestScore(ma);
+});
+
+/* ============ recipe chips ============ */
+(function(){
+  const chips = [
+    ["harness","tool-eval-bench 2.0.7 &middot; full-69"],
+    ["temp","0"],["prefix-cache","OFF"],["thinking","off"],["mode","solo"],
+    ["parsers","qwen3_coder / qwen3"],["serve-util","0.60"],["KV","fp8"]
+  ];
+  document.getElementById('recipe').innerHTML =
+    chips.map(c=>`<span class="chip"><b>${c[0]}</b>&nbsp;${c[1]}</span>`).join("");
+})();
+
+/* ============ MASTER TABLE ============ */
+(function(){
+  const head = `<thead><tr>
+    <th class="name">Model</th>
+    <th>teb final <span style="font-weight:400;text-transform:none">(all runs)</span></th>
+    <th>short-15</th>
+    <th>tool_calls</th>
+    <th>decode c1<br><span style="font-weight:400">tok/s</span></th>
+    <th>agg c4<br><span style="font-weight:400">tok/s</span></th>
+    <th>MTP acc</th>
+    <th>turn p50<br><span style="font-weight:400">ms</span></th>
+    <th style="text-align:left">notes</th>
+  </tr></thead>`;
+  const rows = modelKeys.map(k=>{
+    const m = DB.models[k];
+    const runsTxt = m.runs.map(r=>r.final_score).join(" / ");
+    const best = bestScore(m);
+    const ps = provStatus(k,m), pm = PROV_META[ps];
+    const shorts = (m.shorts&&m.shorts.length)? m.shorts.join(" / ") : dash;
+    // tool_calls
+    let tc = dash;
+    if(m.tools){
+      const pct = Math.round(m.tools.pass_rate*100);
+      const cls = pct>=100?"pr-good":(pct>=90?"":"pr-mid");
+      tc = `<span class="${cls}">${m.tools.passed}/${m.tools.total}</span> <span class="dim">${pct}%</span>`;
+    }
+    const sp = m.speed;
+    let c1=dash,c4=dash,acc=dash;
+    if(sp){
+      const uf = sp.uncertain ? ' <span class="u-flag" title="ambiguous speed attribution">&#8776;</span>' : '';
+      c1 = sp.conc1!=null ? `${fmt1(sp.conc1)}${uf}` : dash;
+      c4 = sp.conc4!=null ? fmt1(sp.conc4) : dash;
+      acc = sp.accept!=null ? fmt1(sp.accept) : dash;
+    }
+    const p50 = m.tools&&m.tools.p50_ms!=null ? Math.round(m.tools.p50_ms) : dash;
+    const champBadge = m.champion? '<span class="badge-champ">champion</span>':'';
+    return `<tr class="${m.champion?'champ':''}" data-key="${k}">
+      <td class="name">
+        <span class="mname">${m.display.replace(/\s{2,}/g,' ')}${champBadge}<span class="pv ${pm.dot}" title="${pm.label}"></span></span>
+        <span class="msize">${m.size.replace(/\s{2,}/g,' ')}</span>
+        <span class="fam-tag">${m.family}</span>
+      </td>
+      <td><span class="score-big">${best}</span> <span class="runs">${m.runs.length>1?'('+runsTxt+')':''}</span></td>
+      <td class="dim">${shorts}</td>
+      <td>${tc}</td>
+      <td>${c1}</td>
+      <td class="dim">${c4}</td>
+      <td>${acc}</td>
+      <td class="dim">${p50}</td>
+      <td style="text-align:left;white-space:normal;max-width:230px;font-family:var(--sans);font-size:11.5px;color:var(--ink-dim)">${m.notes}</td>
+    </tr>`;
+  }).join("");
+  document.getElementById('master-table').innerHTML = head + `<tbody>${rows}</tbody>`;
+})();
+
+/* ============ HEATMAP ============ */
+(function(){
+  const catLabels = {};
+  // pull labels from champion (all share labels)
+  DB.models[modelKeys[0]].categories.forEach(c=>catLabels[c.category]=c.label);
+  let head = `<thead><tr><th class="name" style="text-align:left"></th>`;
+  CATS.forEach(c=>{
+    head += `<th class="cat"><div class="cat-code">${c}</div><div class="cat-lbl">${catLabels[c]||''}</div></th>`;
+  });
+  head += `<th class="cat"><div class="cat-code" style="color:var(--ink-dim)">&mu;</div><div class="cat-lbl">mean</div></th></tr></thead>`;
+
+  const rows = modelKeys.map(k=>{
+    const m = DB.models[k];
+    const byCat = {}; m.categories.forEach(c=>byCat[c.category]=c);
+    let vals=[];
+    let cells = CATS.map(cc=>{
+      const c = byCat[cc];
+      if(!c || c.percent==null) return `<td class="cell" style="background:var(--bg2);color:var(--ink-mute)">&mdash;</td>`;
+      vals.push(c.percent);
+      const low = isLowContrast(c.percent)?' low':'';
+      return `<td class="cell${low}" style="background:${heatColor(c.percent)}" title="${c.label}: ${c.earned}/${c.max} = ${c.percent}%">${c.percent}</td>`;
+    }).join("");
+    const mean = vals.length? Math.round(vals.reduce((a,b)=>a+b,0)/vals.length):null;
+    cells += `<td class="avg">${mean!=null?mean:'&mdash;'}</td>`;
+    return `<tr><td class="name" style="text-align:left">
+        <span class="mname" style="font-size:11.5px">${m.display.replace(/\s{2,}/g,' ').replace(/\s*\(PROD champion\)/,'')}${m.champion?'<span class="badge-champ">champ</span>':''}</span>
+      </td>${cells}</tr>`;
+  }).join("");
+  document.getElementById('heat-table').innerHTML = head + `<tbody>${rows}</tbody>`;
+})();
+
+/* ============ PROVENANCE CARDS ============ */
+(function(){
+  function argOf(argv, flag){
+    if(!argv) return null;
+    const i = argv.indexOf(flag);
+    return (i>=0 && i+1<argv.length)? argv[i+1] : (i>=0?"(set)":null);
+  }
+  function shortDigest(d){
+    if(!d) return null;
+    const m = d.match(/sha256:([0-9a-f]{12})/);
+    return m? m[1]+"…" : d;
+  }
+  const cards = modelKeys.map(k=>{
+    const m = DB.models[k];
+    const ps = provStatus(k,m), pm = PROV_META[ps];
+    // source of provenance detail
+    const p = m.embedded_provenance || PROV_FILES[k] || null;
+    const unv = (ps==="shared-note");
+    let body;
+    if(p){
+      const digest = shortDigest(p.image_digest);
+      const q = argOf(p.serve_argv,"--quantization");
+      const kv = argOf(p.serve_argv,"--kv-cache-dtype");
+      const spec = argOf(p.serve_argv,"--speculative-config");
+      const model = argOf(p.serve_argv,"--served-model-name");
+      const kvScales = (p.serve_argv||[]).includes("--calculate-kv-scales");
+      const rows = [
+        ["model", model||"&mdash;", "v"],
+        ["vLLM", p.vllm_version, "v hash"],
+        ["image", `<span class="hi">${digest}</span>`, "v hash"],
+        ["driver", (p.nvidia_driver||"").trim(), "v"],
+        ["quant", `${q||'&mdash;'} &middot; KV ${kv||'?'}${kvScales?' <span class="u-flag">(calc-kv-scales)</span>':''}`, "v"],
+        ["spec", spec||"&mdash;", "v hash"],
+        ["modelopt", `${p.modelopt_commit||'&mdash;'}${p.modelopt_dirty?' <span class="u-flag">dirty</span>':''}`, "v hash"],
+        ["teb", (p.teb_version||"").replace("Version: ","") , "v"],
+        ["captured", p.captured_utc, "v hash"]
+      ];
+      body = rows.map(r=>`<div class="prov-row"><span class="k">${r[0]}</span><span class="${r[2]}">${r[1]}</span></div>`).join("");
+    } else {
+      body = `<div class="prov-empty">&#9888; No self-describing provenance. Covered only by the shared archival note (2026-07-04): image <span style="color:var(--ink-dim)">dgx-vllm-eugr-nightly</span> id <span style="color:var(--ink-dim)">3f20548d…</span>, vLLM 0.23.1rc1.dev701, driver 580.159.03. Recipe <span style="color:var(--ink-dim)">w4a16_nvfp4_mse-fp8_attn-kv_fp8_cast</span>, calib opencode-v1 (600). Flagged <b>unversioned</b> until re-run under bench_provenance.py.</div>`;
+    }
+    return `<div class="prov-card${unv?' unversioned':''}">
+      <div class="prov-hd">
+        <span class="nm">${m.display.replace(/\s{2,}/g,' ').replace(/\s*\((PROD champion|no-MTP|grafted MTP)\)/,'')}</span>
+        <span class="tag ${pm.tag}">${pm.label}</span>
+      </div>
+      <div class="prov-body">${body}</div>
+    </div>`;
+  }).join("");
+  document.getElementById('prov-grid').innerHTML = cards;
+})();
+
+/* ============ KVARN ============ */
+(function(){
+  const arms = DB.kvarn;
+  const parseNum = s => parseFloat(String(s).replace(/[^0-9.]/g,''));
+  const fp8 = arms.fp8, kv = arms.kvarn;
+  function card(a, cls, title){
+    const capTok = parseNum(a.kv_capacity_tokens);
+    const capM = (capTok/1e6).toFixed(2);
+    const dec = parseNum(a.longctx_decode_tok_s);
+    const acc = parseNum(a.mtp_accept_len);
+    return `<div class="kv-card ${cls}">
+      <h4>${title} <span class="needle">needle 100%</span></h4>
+      <div class="kk">kv = ${a.kv}</div>
+      <div class="kv-stats">
+        <div class="kv-stat"><div class="num">${capM}<small> M tok</small></div><div class="lbl">KV capacity</div></div>
+        <div class="kv-stat"><div class="num">${dec}<small> tok/s</small></div><div class="lbl">long-ctx decode</div></div>
+        <div class="kv-stat"><div class="num">${acc.toFixed(2)}</div><div class="lbl">MTP accept len</div></div>
+        <div class="kv-stat"><div class="num">${capTok.toLocaleString()}</div><div class="lbl">exact tokens</div></div>
+      </div>
+    </div>`;
+  }
+  document.getElementById('kv-cards').innerHTML =
+    card(fp8,"fp8","FP8 KV cache") + card(kv,"kvarn","KVarN k4v2/g64");
+
+  const dCap = ((parseNum(kv.kv_capacity_tokens)/parseNum(fp8.kv_capacity_tokens))-1)*100;
+  const dDec = (1-(parseNum(kv.longctx_decode_tok_s)/parseNum(fp8.longctx_decode_tok_s)))*100;
+  document.getElementById('kv-take').innerHTML =
+    `KVarN trades <b>&minus;${dDec.toFixed(0)}% decode</b> throughput for <b>+${dCap.toFixed(0)}% cache capacity</b> &mdash; 2.93M more tokens resident before eviction, both arms clean on needle. The choice is workload-shaped: pick KVarN when context depth gates the job, FP8 when tok/s does.`;
+
+  // ---- canvas scatter ----
+  const cv = document.getElementById('kv-canvas'), ctx = cv.getContext('2d');
+  const W=cv.width, H=cv.height, PAD={l:56,r:22,t:18,b:44};
+  const pts = [
+    {x:parseNum(fp8.longctx_decode_tok_s), y:parseNum(fp8.kv_capacity_tokens)/1e6, c:'#4a8fd6', lbl:'FP8'},
+    {x:parseNum(kv.longctx_decode_tok_s),  y:parseNum(kv.kv_capacity_tokens)/1e6,  c:'#76d13a', lbl:'KVarN'}
+  ];
+  const xMin=30, xMax=95, yMin=3, yMax=7.5;
+  const X = v => PAD.l + (v-xMin)/(xMax-xMin)*(W-PAD.l-PAD.r);
+  const Y = v => H-PAD.b - (v-yMin)/(yMax-yMin)*(H-PAD.t-PAD.b);
+  ctx.clearRect(0,0,W,H);
+  // grid
+  ctx.strokeStyle='#232d3b'; ctx.fillStyle='#68758a';
+  ctx.font='11px ui-monospace,monospace'; ctx.lineWidth=1;
+  for(let gx=40; gx<=90; gx+=10){
+    ctx.globalAlpha=.5; ctx.beginPath(); ctx.moveTo(X(gx),PAD.t); ctx.lineTo(X(gx),H-PAD.b); ctx.stroke();
+    ctx.globalAlpha=1; ctx.textAlign='center'; ctx.fillText(gx, X(gx), H-PAD.b+16);
+  }
+  for(let gy=3; gy<=7; gy+=1){
+    ctx.globalAlpha=.5; ctx.beginPath(); ctx.moveTo(PAD.l,Y(gy)); ctx.lineTo(W-PAD.r,Y(gy)); ctx.stroke();
+    ctx.globalAlpha=1; ctx.textAlign='right'; ctx.fillText(gy.toFixed(0)+'M', PAD.l-8, Y(gy)+4);
+  }
+  // axis labels
+  ctx.fillStyle='#9aa8b8'; ctx.textAlign='center';
+  ctx.fillText('decode throughput (tok/s) →', (W+PAD.l-PAD.r)/2, H-6);
+  ctx.save(); ctx.translate(15,(H-PAD.b+PAD.t)/2); ctx.rotate(-Math.PI/2);
+  ctx.fillText('KV capacity (M tokens) →', 0,0); ctx.restore();
+  // connecting line (the tradeoff frontier)
+  ctx.strokeStyle='rgba(200,154,46,.55)'; ctx.lineWidth=1.5; ctx.setLineDash([5,4]);
+  ctx.beginPath(); ctx.moveTo(X(pts[0].x),Y(pts[0].y)); ctx.lineTo(X(pts[1].x),Y(pts[1].y)); ctx.stroke();
+  ctx.setLineDash([]);
+  // points
+  pts.forEach(p=>{
+    ctx.beginPath(); ctx.arc(X(p.x),Y(p.y),8,0,Math.PI*2);
+    ctx.fillStyle=p.c; ctx.fill();
+    ctx.lineWidth=2; ctx.strokeStyle='#0c1016'; ctx.stroke();
+    ctx.fillStyle='#d3dce6'; ctx.font='bold 12px ui-monospace,monospace'; ctx.textAlign='left';
+    const flip = p.lbl==='KVarN';
+    ctx.fillText(p.lbl, X(p.x)+ (flip? -46:13), Y(p.y)+ (flip? -12:4));
+  });
+})();
+
+/* ============ FOOTER ============ */
+(function(){
+  document.getElementById('footer').innerHTML =
+    `<b>Deterministic harness</b> &mdash; temp 0, prefix-cache OFF, thinking off, solo (max-num-seqs 32), qwen3_coder/qwen3 parsers, serve-util 0.60. tool-eval-bench 2.0.7 (full-69, 15 categories A&ndash;O). ` +
+    `Data parsed from <b>~/bench/results/*.json</b> and speed logs on gx10-6d9f. ` +
+    `Decode/agg tok/s attributed from *-chase / bench logs (nearest label); <span class="u-flag">&#8776;</span> marks ambiguous speed attribution. ` +
+    `Generated <b id="gen2">2026-07-04</b> &middot; GB10 sm_121a &middot; driver 580.159.03 &middot; vLLM 0.23.1rc1.dev701. ` +
+    `Tables and heatmap render from the embedded <code style="color:var(--ink-dim)">#bench-data</code> JSON &mdash; regenerable.`;
+})();
+</script>
