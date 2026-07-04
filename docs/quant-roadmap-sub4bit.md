@@ -9,9 +9,16 @@ presented as fact. Companion: `plan-chunked-probe.md` (probe infra, SHIPPED),
 
 | Artifact | Score (teb full-69) | Notes |
 |---|---|---|
-| prod HybridQuant-NVFP4 (~5.0 bpp, ModelOpt) | **91** (n=1!) | shorts 100/93/93; needs 2 more full runs before any ship verdict |
-| PrismaQuant v3.2 @ 4.87 | 88 / 89 / 88 (3 full runs, **same weights**) | session A: K88 G67 J83 **L88 O83**; session B (2 runs): L/O/G/J all 100, K 73/73 |
-| PrismaQuant v3.2 @ 5.15 (sibling) | 87 | G/J 100, K 81, D 67; L 88 / O 83; shorts 100/93/100 |
+| prod HybridQuant-NVFP4 (12.5 GiB stored, ModelOpt) | **91 / 92 / 91** (n=3) | 92 tok/s conc1; categories flap ±1 scenario (A hit 67 once, E 67 once, H 100 once) but the TOTAL is stable |
+| PrismaQuant v3.2 @ 4.87 (23.4 GiB stored) | 88 / 89 / 88 / 89 / 89 (n=5, same weights, 3 serve sessions, 2 kernel paths) | 53-55 tok/s; L/O/G/J/K all flapped across sessions — no per-category deficit survives; the ~2.7-pt TOTAL gap vs prod is consistent: ~2 extra scenario drops per run, different ones each time (shallow-margin fragility, not a broken capability) |
+| PrismaQuant v3.2 @ 5.15 (sibling) | 87 (n=1) | superseded by the 4.87 analysis |
+
+**Ship verdict (2026-07-04): prod stays.** It dominates on speed (92 vs 54,
+active-bytes — see below), storage (12.5 vs 23.4 GiB), and holds a small but
+statistically consistent ~2.7-point quality edge (8 runs, no overlap). The
+candidate's path forward is the frequency-weighted reallocation (§6 item 1),
+which attacks speed and storage directly and may also close the quality gap
+(the BF16 budget freed from always-active layers can buy expert protection).
 
 **The eval lesson, hardened twice (2026-07-04):** per-category single-run
 deltas of 1-2 scenarios are NOISE — G swung 67↔100, K 88↔81 between siblings.
