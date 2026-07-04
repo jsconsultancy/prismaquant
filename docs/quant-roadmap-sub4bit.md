@@ -9,12 +9,12 @@ presented as fact. Companion: `plan-chunked-probe.md` (probe infra, SHIPPED),
 
 | Artifact | Score (teb full-69) | Notes |
 |---|---|---|
-| prod HybridQuant-NVFP4 (12.5 GiB stored, ModelOpt) | **91 / 92 / 91** (n=3) | 92 tok/s conc1; categories flap ±1 scenario (A hit 67 once, E 67 once, H 100 once) but the TOTAL is stable |
+| prod HybridQuant-NVFP4 (~21.2 GiB stored, ModelOpt) | **91 / 92 / 91** (n=3) | 92 tok/s conc1; categories flap ±1 scenario (A hit 67 once, E 67 once, H 100 once) but the TOTAL is stable |
 | PrismaQuant v3.2 @ 4.87 (23.4 GiB stored) | 88 / 89 / 88 / 89 / 89 (n=5, same weights, 3 serve sessions, 2 kernel paths) | 53-55 tok/s; L/O/G/J/K all flapped across sessions — no per-category deficit survives; the ~2.7-pt TOTAL gap vs prod is consistent: ~2 extra scenario drops per run, different ones each time (shallow-margin fragility, not a broken capability) |
 | PrismaQuant v3.2 @ 5.15 (sibling) | 87 (n=1) | superseded by the 4.87 analysis |
 
 **Ship verdict (2026-07-04): prod stays.** It dominates on speed (92 vs 54,
-active-bytes — see below), storage (12.5 vs 23.4 GiB), and holds a small but
+active-bytes — see below), storage (~21.2 vs 23.4 GiB), and holds a small but
 statistically consistent ~2.7-point quality edge (8 runs, no overlap). The
 candidate's path forward is the frequency-weighted reallocation (§6 item 1),
 which attacks speed and storage directly and may also close the quality gap
@@ -230,31 +230,45 @@ probe.sh). The cause is the ALLOCATION SHAPE, measured from safetensors
 headers (`active_bytes.py` method — stored bytes, so packed fp4/fp8/scales
 counted true):
 
+**CORRECTED 2026-07-04 (the first measurement was against an incomplete hub
+snapshot missing shard 1 — model-00001-of-00003, 9.37 GB — which undercounted
+prod by ~8.7 GiB; caught while size-checking prod for the HF upload). Numbers
+below are from the COMPLETE flat serve-mount dir and the full candidate export:**
+
 | per decoded token | prod | v32 candidate |
 |---|---|---|
-| always-active (attn/dense/norm) | 0.75 GiB | **3.07 GiB** (BF16) |
-| embed+lm_head | 0.27 GiB (quantized) | 1.89 GiB (BF16) |
-| experts × 8/256 | 0.31 GiB | 0.53 GiB |
-| **bytes/token** | **1.33 GiB** | **4.54 GiB** |
-| BW ceiling @~210 GB/s | ~158 tok/s | ~46 tok/s |
+| always-active (attn/dense/norm) | 1.55 GiB | **3.07 GiB** (BF16) |
+| lm_head (read fully each token) | 0.27 GiB | 0.95 GiB (BF16) |
+| experts × 8/256 | 0.53 GiB | 0.53 GiB *(identical)* |
+| **bytes/token** | **2.34 GiB** | **4.54 GiB** |
+| BW ceiling @~210 GB/s | **~90 tok/s** | ~46 tok/s |
 | measured (MTP on) | 88-92 | 53-55 |
 
-**Also corrects the size story, in prod's favor:** true stored bytes are
-prod **12.5 GiB** vs candidate **23.4 GiB**. The "prod pays ~0.15-0.3 bpp"
-claim was wrong on both sides — allocator "4.87 bpp achieved" is internal
-accounting over targeted layers, while prod's true storage is ~3.1 bpp
-equivalent. Prod currently dominates on speed AND memory; we tie on quality.
+The prod ceiling (~90) landing on the measured 92 is the tell the model is
+right. **The sharpest fact: expert stored bytes are IDENTICAL (16.88 GiB
+each — both quantize experts to 4-bit NVFP4 with fp8 scales; A4 vs A16 adds
+no stored bytes).** PrismaQuant's Fisher allocation bought NOTHING on the
+experts vs ModelOpt's uniform recipe, and spent its whole BF16 budget on the
+always-active + lm_head path — exactly the bytes read every token. The entire
+speed AND size gap is those 2.2 GiB.
+
+**Size story corrected (was wrong in prod's favor, now only mildly):** true
+stored bytes prod **~21.2 GiB** vs candidate **23.4 GiB** (not 12.5 vs 23.4).
+Prod ≈ 4.85 bpp-equiv (the original "~5.0 bpp" belief was right; my "~3.1 bpp"
+correction was the artifact of the missing shard — retracted). Prod is
+smaller by ~2.2 GiB and faster by ~1.7×; both trace to the same 2.2 GiB.
 
 **The allocator gap this exposes (top new work item):** PrismaQuant optimizes
 quality per STORED bit with no concept of read frequency. On a MoE,
 always-active layers are read EVERY token (256/8 = 32× an expert's
-amortized rate), yet the allocator parked BF16 exactly there. Fix: price
-each layer's bits by activation frequency (a per-token-byte budget or a
-second constraint), or cheaply approximate with a format floor. **Immediate
-ratchet move (uses cached probe/cost, no new pipeline run):** pin all
-non-expert layers to ≤FP8 (attn/dense/embed/lm_head; NVFP4A16 once servable),
-re-run allocator+recache+export only, and re-bench. Target always-active
-≤1 GiB → ~1.6 GiB/token → prod-class decode with PrismaQuant expert placement.
+amortized rate), yet the allocator parked BF16 exactly there while matching
+prod's expert budget. Fix: price each layer's bits by activation frequency
+(a per-token-byte budget or a second constraint), or cheaply approximate with
+a format floor. **Immediate ratchet move (uses cached probe/cost, no new
+pipeline run):** pin all non-expert layers to ≤FP8 (attn/dense/embed/lm_head;
+NVFP4A16 once servable), leave experts as-is (already matched), re-run
+allocator+recache+export only, re-bench. Target always-active+lm_head ≈ prod's
+1.8 GiB → ~2.3 GiB/token → prod-class decode, ~21 GiB, PrismaQuant experts.
 
 ## Prod-vs-PrismaQuant: what prod actually does "right" (2026-07-04 synthesis, REVISED after postmortem)
 
@@ -264,8 +278,9 @@ act16 conservatism bought QUALITY died with the L/O refutation: on quality,
 candidates are within noise of prod (91 n=1 vs 88/89/88). Prod's real,
 measured edge is that its blunt uniformity **quantizes the always-active
 path** (attn/dense/embed/lm_head all fp8/fp4) — which on a memory-bound MoE
-buys BOTH decode speed (1.33 vs 4.54 GiB/token → 92 vs 54 tok/s) AND storage
-(12.5 vs 23.4 GiB). See "92-vs-53 RESOLVED" above. "Prod is luck" is now
+buys BOTH decode speed (2.34 vs 4.54 GiB/token → 92 vs 54 tok/s) AND storage
+(~21.2 vs 23.4 GiB), while its experts cost the SAME 16.88 GiB as ours. See
+"92-vs-53 RESOLVED" above. "Prod is luck" is now
 precisely false: uniform low-bit everywhere is accidentally the right
 active-bytes policy; our Fisher-guided BF16 protection was placed exactly
 where decode pays 32× the amortized expert rate. Prod still loses on: K
