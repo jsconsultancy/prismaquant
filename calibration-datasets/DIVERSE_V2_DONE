@@ -1,0 +1,59 @@
+diverse-v2 calibration build — DONE
+====================================
+Output: /home/jason/dq-runs/calibration/diverse-v2.jsonl
+Built:  2026-06-29 (DGX, CPU/IO only, nice -n 19, no GPU touched; vllm-cand bench left untouched)
+
+LINE COUNT: 257  (1 __manifest__ row + 256 {"text"} rows)  [VERIFIED]
+  - line 1 = __manifest__ (no text/messages key)
+  - 256/256 remaining rows are exactly {"text": "..."}; 0 malformed
+
+REALIZED PER-DOMAIN ROW COUNTS (manifest mix_counts):
+  prose         64
+  code          26
+  math          51
+  multilingual  13
+  opencode      51   (nvidia/OpenCodeInstruct, text = input + "\n\n" + output)
+  fable         51   (local agentic traces rendered via Qwen chat_template;
+                      45/51 windows contain visible <tool_call>/<function=/<parameter= markup)
+  TOTAL        256
+  -> matches Jason final mix: prose .25 / code .10 / math .20 / multilingual .05 / opencode .20 / fable .20
+
+TOKEN-LENGTH SPOT CHECK (target 4096; decode->re-encode round-trip is slightly lossy, as in v1):
+  row1=4088  row52=3902  row128=4055  row200=4091  row256=4065
+
+MANIFEST:
+  schema:        prismaquant.calibration.diverse_v2
+  version:       diverse-v2
+  seed:          20260628
+  row_count:     256
+  target_tokens: 4096
+  mix:           {prose:0.25, code:0.10, math:0.20, multilingual:0.05, opencode:0.20, fable:0.20}
+  mix_counts:    {prose:64, code:26, math:51, multilingual:13, opencode:51, fable:51}
+  tokenizer:     /home/jason/.cache/huggingface/hub/models--Qwen--Qwen3.6-27B/snapshots/6a9e13bd6fc8f0983b9b99948120bc37f49c13e9  (eos_token_id 248046)
+  records_sha256: f154fbf93fa9a3f38d1bc5ef8de625c25d7f9bf84aa0fb55a5247371080c5d31
+  pinned per-source revisions:
+    prose        HuggingFaceFW/fineweb-edu @ 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9 (config sample-10BT)
+    code         bigcode/starcoderdata @ 9fc30b578cedaec69e47302df72cf00feed7c8c4 (gated on host)
+                 -> fallback HSH-Intelligence/github-code-corpus-sample @ e77fb393858a90005371bdb28e9a5ff4fcd81eb8
+    math         EleutherAI/proof-pile-2 @ 901a9273a770e9d4138c5ddd91802f9c5c6cdc4b
+                 -> fallback open-web-math/open-web-math @ fde8ef8de2300f5e778f56261843dab89f230815
+    multilingual Muennighoff/flores200 @ 9660f10339cfc46a369a4d95fccb301a739c3fa8
+                 -> hlillemark/flores200_8_val_test @ 4958a03c342fa1bbe9a38fd4bba6e423254f62f5
+                 -> facebook/xnli @ b8dd5d7af51114dbda02c0e3f6133f332186418e
+    opencode     nvidia/OpenCodeInstruct @ 8f3ba5bafe4d6e8db46082cf7ae6741bc370604d  (CC BY 4.0, not gated)
+    fable        local:/home/jason/ofqwen/data/fable-all.jsonl (2626 rows)
+
+FABLE ANTI-OVERFIT SKIP:
+  Rows whose tool set is a SUBSET of the tool-eval-bench toy-tool set are skipped.
+  Toy-tool set = 52 names from tool-eval-bench domain/tools.py (12 universal) +
+  domain/tools_large.py (40 extended): get_weather, get_stock_price, web_search,
+  send_email, calculator, ... transfer_funds. Fable traces use real agent tools
+  (Bash/Edit/Read/Write/ToolSearch/mcp__*), so none were subset-skipped in practice;
+  the guard protects against future toy-only traces.
+
+BUILDER:
+  /home/jason/prismaquant-fork/tools/build_diverse_calibration_v2.py  (DGX)
+  TODO: sync back to Windows repo D:\Dev-Python Scripts\PrismaQuant\tools\ and COMMIT.
+  (Windows working copy currently at D:\Dev-Python Scripts\HybridQuant-OFQwen\build_diverse_calibration_v2.py)
+
+Build log: /home/jason/dq-runs/calibration/diverse-v2.build.log
