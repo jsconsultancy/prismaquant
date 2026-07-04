@@ -322,15 +322,22 @@ with/without `--enforce-eager`, with/without page-cache drop, with/without
 the June env set (TORCH_CUDA_ARCH_LIST etc.). All 21 shards sha256-verified
 against LFS. No Python traceback, no host oom-kill; kernel log shows NVRM
 `NV_ERR_NO_MEMORY` from `_memdescAllocInternal` when allocations stack.
-June's stack served 66 GiB BF16 (Qwopus baseline) at util 0.7 — so this is
-a **loader/driver regression in the Jul-1 nightly** (suspects: the fork's
-new auto-prefetch weight_utils path, or a GB10 driver carveout the loader
-now hits; `MODELOPT_FORCE_GPU0_GIB=110` exists because GB10 misreports GPU0
-memory). Largest successful load on this nightly: ~25 GiB (quantized).
-**Workaround in use:** `--cpu-offload-gb 45` keeps resident weights under
-the wall (identical bf16 numerics, slow decode — fine for quality-reference
-serves). **Opus TODO:** bisect nightlies or test a newer one; needed for any
-future BF16-reference bench of 30B+ models.
+June's stack served 66 GiB BF16 (Qwopus baseline) at util 0.7. Elimination
+matrix (8 rounds, 2026-07-04): util 0.5-0.85 ✗, enforce-eager ✗, page-cache
+drop ✗, June env set ✗, `--cpu-offload-gb 45` ✗ (dies EARLIER — pinned
+buffers hit the wall sooner), **KVarN image (upstream-0.23.0 loader) ✗**,
+**no expandable_segments ✗**. Driver binary unchanged since April
+(580.159.03; dpkg shows no nvidia package changes). Conclusion: **platform
+BOOT-STATE regression** — the box was rebooted 2026-07-03 09:55 (post-OOM
+recovery) and every known-good >30 GiB BF16 load predates it. Largest
+successful post-reboot load: ~25 GiB (quantized). NVRM emits
+`NV_ERR_NO_MEMORY` from `_memdescAllocInternal` once model allocations
+accumulate past ~25-30 GiB. **No serving workaround found.**
+**Opus TODO (needs Jason for the reboot):** compare GB10 carveout/module
+state pre/post boot (`nvidia-smi -q` memory sections, `/proc/driver/nvidia`,
+kernel cmdline, `nvidia-smi conf-compute`/carveout settings, dmesg boot
+lines mentioning carveout/UVM sizes); a controlled reboot may restore June
+behavior — verify with a 40 GiB dummy load BEFORE relying on it.
 
 Two ops rules earned the hard way today: (1) after `docker stop vllm-server`,
 WAIT for `free -g` available ≥90 G before serving big (UVM reclaim lags the
