@@ -36,6 +36,33 @@ rm -f "$DONE" "$FAIL"
 exec > >(tee -a "$LOG") 2>&1
 echo "================ HYBRIDQUANT [$RUN_NAME] model=$MODEL recipe=$RECIPE calib=$CALIB ${CALIB_SIZE}x${CALIB_SEQ} $(date) ================"
 
+# Provenance (Jason 2026-07-04: benches/artifacts without versions are
+# worthless). Recorded up front; copied into the export at the end.
+MODELOPT_COMMIT=$(git -C /home/jason/Model-Optimizer rev-parse HEAD 2>/dev/null | cut -c1-12)
+MODELOPT_DIRTY=$(git -C /home/jason/Model-Optimizer status --porcelain 2>/dev/null | head -1)
+[ -n "$MODELOPT_DIRTY" ] && echo "[hq] WARNING: Model-Optimizer checkout is DIRTY — provenance degraded"
+CALIB_HOST=${CALIB/\/work\///home/jason/dq-runs/}
+python3 - "$RUN_NAME" > /tmp/provenance-$RUN_NAME.json <<PY
+import json, sys, hashlib, subprocess
+def h(p):
+    try: return hashlib.sha256(open(p,'rb').read()).hexdigest()[:16]
+    except Exception: return None
+def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout.strip()
+print(json.dumps({
+  "run_name": sys.argv[1],
+  "date": sh("date -Is"),
+  "model_snapshot": "$SNAP_HOST" if False else "${SNAP_HOST:-}",
+  "recipe": "$RECIPE",
+  "recipe_sha16": h("/home/jason/Model-Optimizer/modelopt_recipes/$RECIPE.yaml"),
+  "modelopt_commit": "$MODELOPT_COMMIT", "modelopt_dirty": bool("""$MODELOPT_DIRTY"""),
+  "calib_file": "$CALIB", "calib_sha16": h("$CALIB_HOST"),
+  "calib_size": "$CALIB_SIZE", "calib_seq": "$CALIB_SEQ",
+  "image": "$IMG", "image_digest": sh("docker inspect $IMG --format '{{index .RepoDigests 0}}' 2>/dev/null || docker inspect $IMG --format '{{.Id}}'"),
+  "nvidia_driver": sh("head -1 /proc/driver/nvidia/version | grep -oE '[0-9]+[.][0-9]+[.][0-9]+' | head -1"),
+  "host_boot": sh("uptime -s"),
+}, indent=1))
+PY
+
 # Resolve MODEL -> container snapshot path (hub mounted at /root/.cache/huggingface)
 if [ -d "$MODEL" ]; then
   SNAP_HOST="$MODEL"
@@ -111,6 +138,7 @@ if [ "$rc" = "0" ] && [ -f "$OUT_HOST/config.json" ]; then
     echo "[quant] export FAILED the verify gate — not placing hub link"
     exit 1
   fi
+  cp /tmp/provenance-$RUN_NAME.json "$OUT_HOST/provenance.json" 2>/dev/null && echo "[hq] provenance.json embedded"
   rm -rf "$HUBDIR"; mkdir -p "$HUBDIR"; cp -al "$OUT_HOST"/. "$HUBDIR"/ && echo "[place] -> $HUBDIR"
   python3 /home/jason/bench/active_bytes.py "$OUT_HOST" "$OUT_HOST" 2>/dev/null | head -12 || true
   echo DONE > "$DONE"; echo "[quant] OK -> $OUT_HOST"
