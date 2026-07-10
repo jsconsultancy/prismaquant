@@ -6183,6 +6183,15 @@ NVFP4_SCHEME = {
 # sparse GEMM) instead of the dense CompressedTensorsW4A4Fp4. The on-disk tensors
 # are weight_a_comp / weight_e / weight_sfa (CUTLASS sparse layout), not
 # weight_packed/weight_scale.
+#
+# PHYSICAL SF vector caveat: the GB10 SPARSE block-scaled MMA uses a scale vector
+# of 32 logical K elements (SPARSE_SFVEC=32 in vllm_patches/nvfp4_2of4/
+# nvfp4_2of4_ext.cu; 32 logical == 16 compressed on the 2:4 A side), so served
+# layers require K % 32 == 0 — enforced by the scheme's create_weights guard
+# (SPARSE_K_ALIGN in compressed_tensors_w4a4_2of4_nvfp4.py). `group_size` below
+# deliberately STAYS 16: it is the ct-parseable dense-NVFP4 SF-group semantic and
+# must remain byte-identical to NVFP4_SCHEME (the `format` string is the only
+# discriminator; nothing in the serve path consumes group_size for this scheme).
 NVFP4_2OF4_SCHEME = {
     "format": "nvfp4-2of4-sparse",
     "weights": {

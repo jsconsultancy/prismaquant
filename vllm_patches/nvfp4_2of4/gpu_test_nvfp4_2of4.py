@@ -76,9 +76,11 @@ class W4A4Sparse2of4Linear:
         # X: [M_tok, K] bf16 -> dense NVFP4, then sparse GEMM -> [M_tok, N_out].
         M = X.shape[0]
         B_codes, SFB = ext.quantize_nvfp4(X, self.N, False, False)
+        # [no-transpose] the GEMM epilogue emits D ColumnMajor -> the returned
+        # tensor is already [M_tok, N_out] row-major; no .t().contiguous().
         D = ext.sparse_gemm_2of4(self.A_comp, self.E, self.SFA,
                                  B_codes.contiguous(), SFB, self.N, M, self.K)
-        return D.t().contiguous()                   # [M_tok, N_out]
+        return D                                    # [M_tok, N_out]
 
     def forward_codes(self, B_codes, SFB, M):
         D = ext.sparse_gemm_2of4(self.A_comp, self.E, self.SFA,
@@ -135,14 +137,14 @@ def main():
             X = (torch.randn(Mp, K, device=dev) * 0.5).to(torch.bfloat16)
             B_codes, SFB = ext.quantize_nvfp4(X, N, False, False)
             Xq = ext.dequant_nvfp4(B_codes.contiguous(), SFB, Mp, N, K, False)
-            D = lin.forward_codes(B_codes.contiguous(), SFB, Mp)  # [N, Mp]
+            D = lin.forward_codes(B_codes.contiguous(), SFB, Mp)  # [Mp, N]
             # (a) served-correct: vs dense-NVFP4 GEMM of the SAME served weight.
-            ref = (lin.Wq.float() @ Xq.float().t())               # [N, Mp]
-            err = rel_l2(D[:, :M], ref[:, :M])
+            ref = (Xq.float() @ lin.Wq.float().t())               # [Mp, N]
+            err = rel_l2(D[:M], ref[:M])
             # (b) vs independent torch NVFP4 of the pruned weight + torch-NVFP4 act.
             Xt = torch_nvfp4(X, False, ext.sf_vec_size())
-            ref_t = (Wt.float() @ Xt.float().t())
-            err_t = rel_l2(D[:, :M], ref_t[:, :M])
+            ref_t = (Xt.float() @ Wt.float().t())
+            err_t = rel_l2(D[:M], ref_t[:M])
             ok = err < 5e-2 and err_t < 6e-2
             all_pass &= ok
             tag = ' (pad%d)' % Mp if Mp != M else '       '

@@ -68,7 +68,10 @@ def test_sparse_error_not_better_than_dense():
 
 def test_format_registered_and_budgeted():
     spec = get_format("NVFP4_2of4")
-    assert spec.exportable_to_vllm is False
+    # Servable: export_native_compressed.py emits the CUTLASS-compressed
+    # artifacts and the W4A4-2of4 sparse GEMM bridge ships in the fork-derived
+    # overlay image (vllm_patches/nvfp4_2of4), so the format is exportable.
+    assert spec.exportable_to_vllm is True
     assert spec.min_capability_sm == 121
     # 4 weight * 0.5 kept + 1.0 meta + 8 scale / 16 group = 3.5 bpp
     assert abs(spec.effective_bits - 3.5) < 1e-6

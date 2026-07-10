@@ -18,7 +18,8 @@
 //                               on-disk tensors) + the SF logical/physical sizes.
 //
 // The CUTLASS type config below is copied verbatim from the PROVEN M1
-// nvfp4bench/src/gemm_cutlass.cu `sps` namespace (relerr 0). ArchTag is Sm120
+// nvfp4bench/src/gemm_cutlass.cu `sps` namespace (relerr 0) (except D layout
+// -- see [no-transpose]). ArchTag is Sm120
 // even on sm_121 (sm_121a comes from the -gencode flag; CUTLASS dispatches via
 // the SM120/121 macros).
 //
@@ -29,6 +30,12 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <mutex>
+#include <unordered_map>
 
 #include "cutlass/cutlass.h"
 #include "cute/tensor.hpp"
@@ -66,6 +73,9 @@ using ElementC   = cutlass::bfloat16_t;
 using ElementD   = cutlass::bfloat16_t;
 using LayoutCTag = cutlass::layout::RowMajor;
 using LayoutDTag = cutlass::layout::RowMajor;
+// [no-transpose] Sparse epilogue emits D ColumnMajor over (M=N_out, N=Mp_tok),
+// i.e. D as [Mp_tok, N_out] row-major -> the Python apply drops .t().contiguous().
+using LayoutDTagSp = cutlass::layout::ColumnMajor;
 constexpr int AlignmentC = 128 / cutlass::sizeof_bits<ElementC>::value;
 constexpr int AlignmentD = 128 / cutlass::sizeof_bits<ElementD>::value;
 using ElementAccumulator = float;
@@ -74,7 +84,8 @@ using ArchTag            = cutlass::arch::Sm120;
 
 // ===========================================================================
 // SPARSE config  (example 80b: NVFP4 x NVFP4, 2:4 structured sparse on A).
-// Verbatim from gemm_cutlass.cu `sps` namespace.
+// Verbatim from gemm_cutlass.cu `sps` namespace (except D layout -- see
+// [no-transpose]).
 // ===========================================================================
 constexpr int AlignmentA = 64;
 constexpr int AlignmentB = 32;
@@ -88,7 +99,7 @@ using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBui
     cutlass::epilogue::collective::EpilogueTileAuto,
     ElementAccumulator, ElementAccumulator,
     ElementC, LayoutCTag, AlignmentC,
-    ElementD, LayoutDTag, AlignmentD,
+    ElementD, LayoutDTagSp, AlignmentD,
     cutlass::epilogue::SparseTmaWarpSpecializedCooperativeSm120>::CollectiveOp;
 
 using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
@@ -290,10 +301,10 @@ std::vector<torch::Tensor> compress_2of4(torch::Tensor A_dense_fp4, int64_t M, i
 // M2b: the sparse 2:4 NVFP4 block-scaled GEMM.
 //   A_comp : uint8 [A_comp_bytes]   (fp4 codes, fill_layoutA)
 //   E      : uint8 [E_bytes]        (metadata, fill_layoutE)
-//   SFA    : uint8 [sfa_numel]      (e4m3 per-16, Sm1xx swizzle)
+//   SFA    : uint8 [sfa_numel]      (e4m3 per-32 (logical; cf. SPARSE_SFVEC), Sm1xx swizzle)
 //   B      : uint8 [N, K/2]         (dense NVFP4, column-major K x N == row-major N x K)
-//   SFB    : uint8 [sfb_numel]      (e4m3 per-16, Sm1xx swizzle)
-//   -> D   : bf16 [M, N]
+//   SFB    : uint8 [sfb_numel]      (e4m3 per-32 (logical; cf. SPARSE_SFVEC), Sm1xx swizzle)
+//   -> D   : bf16 [N, M] row-major (= [Mp_tok, N_out]; ColumnMajor over (M,N), see [no-transpose])
 // ---------------------------------------------------------------------------
 torch::Tensor sparse_gemm_2of4(torch::Tensor A_comp, torch::Tensor E,
                                torch::Tensor SFA, torch::Tensor B,
@@ -307,6 +318,13 @@ torch::Tensor sparse_gemm_2of4(torch::Tensor A_comp, torch::Tensor E,
   TORCH_CHECK(B.numel() == N * (K/2), "B numel mismatch: got ", B.numel(),
               " expected ", N*(K/2));
 
+  // [PROFILE] env-gated host timing of each sub-step (NVFP4_2OF4_PROFILE=1).
+  // [host-overhead] static const: read the env var ONCE, not on every forward.
+  static const bool _pf = std::getenv("NVFP4_2OF4_PROFILE") != nullptr;
+  auto _now = []{ return std::chrono::high_resolution_clock::now(); };
+  decltype(_now()) _t0{}, _t1{}, _t2{}, _t3{}, _t4{}, _t5{}, _t6{}, _t7{};
+  if (_pf) _t0 = _now();
+
   auto problem = make_shape(int(M), int(N), int(K), 1);
 
   auto layout_a   = SparseConfig::fill_layoutA(problem);
@@ -316,9 +334,12 @@ torch::Tensor sparse_gemm_2of4(torch::Tensor A_comp, torch::Tensor E,
   auto stride_d   = cutlass::make_cute_packed_stride(StrideD{}, {int(M), int(N), 1});
   auto layout_sfa = Sm1xxBlkScaledConfig::tile_atom_to_shape_SFA(problem);
   auto layout_sfb = Sm1xxBlkScaledConfig::tile_atom_to_shape_SFB(problem);
+  if (_pf) _t1 = _now();
 
   auto opts_d = torch::dtype(torch::kBFloat16).device(A_comp.device());
-  auto D = torch::empty({M, N}, opts_d);
+  // [no-transpose] D is ColumnMajor over (M=N_out, N=Mp_tok) -> back it with a
+  // [Mp_tok, N_out] row-major torch tensor (D(i,j) at i + j*M == [j][i]).
+  auto D = torch::empty({N, M}, opts_d);
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
@@ -338,26 +359,79 @@ torch::Tensor sparse_gemm_2of4(torch::Tensor A_comp, torch::Tensor E,
         sfa_ptr,    layout_sfa,
         sfb_ptr,    layout_sfb },
       {{1.0f, 0.0f}, (const ElementC*)nullptr, stride_c, d_ptr, stride_d}};
+  if (_pf) _t2 = _now();
 
   Gemm gemm;
-  cutlass::Status s = gemm.can_implement(args);
-  TORCH_CHECK(s == cutlass::Status::kSuccess,
-              "sparse gemm can_implement: ", cutlass::cutlassGetStatusString(s));
-  size_t ws = Gemm::get_workspace_size(args);
-  cutlass::device_memory::allocation<uint8_t> wsbuf(ws);
-  s = gemm.initialize(args, wsbuf.get(), stream);
+  // [host-overhead] can_implement and get_workspace_size depend only on the
+  // problem shape (all layouts/strides above derive from M,N,K), NOT on the
+  // per-call tensor pointers, so memoize verdict + workspace byte size per
+  // (M,N,K). initialize(args, ws, stream) binds the per-call pointers and MUST
+  // still run every call (cheap host work once these two are cached).
+  static std::mutex _plan_mu;
+  static std::unordered_map<uint64_t, size_t> _plan_ws;  // key -> ws bytes;
+                                                         // presence == can_implement OK
+  // Pack (M,N,K) into one uint64 key: 21 bits each (< 2,097,152 covers any
+  // realistic N_out / padded-token / K extent). Oversized dims skip the cache.
+  const bool _cacheable =
+      (uint64_t)M < (1ull << 21) && (uint64_t)N < (1ull << 21) &&
+      (uint64_t)K < (1ull << 21);
+  const uint64_t _key =
+      ((uint64_t)M << 42) | ((uint64_t)N << 21) | (uint64_t)K;
+  size_t ws = 0;
+  bool _plan_hit = false;
+  if (_cacheable) {
+    std::lock_guard<std::mutex> _lk(_plan_mu);
+    auto it = _plan_ws.find(_key);
+    if (it != _plan_ws.end()) { ws = it->second; _plan_hit = true; }
+  }
+  cutlass::Status s;
+  if (!_plan_hit) {
+    s = gemm.can_implement(args);
+    TORCH_CHECK(s == cutlass::Status::kSuccess,
+                "sparse gemm can_implement: ", cutlass::cutlassGetStatusString(s));
+    if (_pf) _t3 = _now();
+    ws = Gemm::get_workspace_size(args);
+    if (_cacheable) {
+      std::lock_guard<std::mutex> _lk(_plan_mu);
+      _plan_ws.emplace(_key, ws);
+    }
+  } else {
+    if (_pf) _t3 = _now();
+  }
+  if (_pf) _t4 = _now();
+  // [capture-safe] CUTLASS workspace from the torch caching allocator instead of
+  // cutlass::device_memory::allocation (a raw cudaMalloc, illegal during CUDA-graph
+  // capture). torch::empty is stream-ordered via the caching allocator -> capture-safe.
+  // (ws==0 -> empty tensor; data_ptr() is then nullptr, which CUTLASS accepts.)
+  auto ws_opts = torch::dtype(torch::kUInt8).device(D.device());
+  torch::Tensor wsbuf = torch::empty({(int64_t)ws}, ws_opts);
+  uint8_t* ws_ptr = ws ? wsbuf.data_ptr<uint8_t>() : nullptr;
+  if (_pf) _t5 = _now();
+  s = gemm.initialize(args, ws_ptr, stream);
   TORCH_CHECK(s == cutlass::Status::kSuccess,
               "sparse gemm initialize: ", cutlass::cutlassGetStatusString(s));
+  if (_pf) _t6 = _now();
   s = gemm.run(stream);
   TORCH_CHECK(s == cutlass::Status::kSuccess,
               "sparse gemm run: ", cutlass::cutlassGetStatusString(s));
+  if (_pf) {
+    _t7 = _now();
+    auto us=[](decltype(_t0) a, decltype(_t0) b){
+      return std::chrono::duration<double,std::micro>(b-a).count(); };
+    fprintf(stderr,
+      "[PROF sparse_gemm M=%ld N=%ld K=%ld] layout=%.1f allocD+args=%.1f "
+      "can_impl=%.1f get_ws=%.1f(ws=%zu) alloc_ws=%.1f init=%.1f run_launch=%.1f total=%.1f us\n",
+      (long)M,(long)N,(long)K, us(_t0,_t1),us(_t1,_t2),us(_t2,_t3),us(_t3,_t4),ws,
+      us(_t4,_t5),us(_t5,_t6),us(_t6,_t7),us(_t0,_t7));
+  }
   return D;
 }
 
 int64_t sf_vec_size_py() { return sf_vec_size(); }
 
 // ---------------------------------------------------------------------------
-// Sparse selfcheck, EXACT port of nvfp4bench gemm_cutlass.cu selfcheck_sparse:
+// Sparse selfcheck, EXACT port of nvfp4bench gemm_cutlass.cu selfcheck_sparse
+// (except D layout -- see [no-transpose]):
 // CUTLASS-filled A (masked by structure_sparse_zero_mask_fill) + compressor +
 // sparse GEMM, compared to the host block-scaled oracle on the decompressed A.
 // Proves THIS TU's sparse GEMM type config is correct (expect relerr ~0).
@@ -530,8 +604,9 @@ __device__ __forceinline__ float ue4m3_round(float x) {
 constexpr float FP4_MAX = 6.0f;
 constexpr int SF_VEC = SPARSE_SFVEC;   // 32 (sparse scale-vector size)
 
-// One thread per (row, group-of-16). PRUNE toggles 2:4 magnitude pruning (per
-// contiguous 4 along K) before the per-16 NVFP4 quant of survivors. The SF
+// Each thread processes GPT(=4) SF-groups (32 elems each) in a grid-stride
+// loop (see [ilp-quant] below). PRUNE toggles 2:4 magnitude pruning (per
+// contiguous 4 along K) before the per-group NVFP4 quant of survivors. The SF
 // layout is rebuilt inside the kernel from (rows,K) with the SAME config the
 // GEMM uses, so the swizzled write lands exactly where the GEMM reads.
 template <bool PRUNE, bool IS_A>
@@ -539,13 +614,16 @@ __global__ void quant_nvfp4_sf_kernel(
     const __nv_bfloat16* __restrict__ W, int rows, int N_or_M, int K,
     uint8_t* __restrict__ codes, uint8_t* __restrict__ sf_base)
 {
-  int row = blockIdx.x * blockDim.x + threadIdx.x;   // one thread per row
-  if (row >= rows) return;
+  // [fast-quant] One thread per (row, SF-group), NOT one-thread-per-row. At
+  // decode rows=M (~8 tokens) the old mapping left all but 8 threads idle and
+  // serialized the whole K dimension per thread (~1000x too slow, cost prop. K).
+  // Each SF-group (VEC elems) is fully independent (own scale/SF-slot/codes), so
+  // a flat (row*sf_groups) mapping is bit-identical but massively parallel.
   // The SPARSE NVFP4 block-scaled MMA uses SFVecSize = SF_VEC (32) logical
-  // elements per scale (A is 2:4-compressed, so 32 logical == 16 physical). The
-  // scale group is therefore 32 elements, NOT 16. (Dense NVFP4 uses 16.)
+  // elements per scale (A is 2:4-compressed, so 32 logical == 16 physical).
   const int VEC = SF_VEC;
   int sf_groups = K / VEC;
+  long total = (long)rows * sf_groups;
 
   // SF layout identical to the GEMM's (tile_atom_to_shape_SF{A,B} use (M/N, K)).
   auto layout_sf = IS_A
@@ -553,45 +631,88 @@ __global__ void quant_nvfp4_sf_kernel(
       : Sm1xxBlkScaledConfig::tile_atom_to_shape_SFB(make_shape(N_or_M, rows, K, 1));
   auto tSF = make_tensor(make_gmem_ptr(reinterpret_cast<ElementSF*>(sf_base)), layout_sf);
 
-  const __nv_bfloat16* wrow = W + (size_t)row * K;
-  for (int g = 0; g < sf_groups; ++g) {
-    int base = g * VEC;
-    float vals[SF_VEC];
-    for (int i = 0; i < VEC; ++i) vals[i] = __bfloat162float(wrow[base + i]);
-
-    // 2:4 prune at the compressor's granularity: LogicalElemsAPerChunk=8 (= 4
-    // fp4 PAIRS); per chunk-of-8 keep the 2 highest-|.| PAIRS, zero the other 2
-    // (whole-pair, ElemsARawPerElementAMmaRaw=2). A 32-elem SF group = 4 chunks.
-    if (PRUNE) {
-      for (int ch = 0; ch < VEC/8; ++ch) {
-        int o = ch * 8;
-        float pm[4];
-        for (int p = 0; p < 4; ++p)
-          pm[p] = fabsf(vals[o+2*p]) + fabsf(vals[o+2*p+1]);
-        int s0=0; for (int p=1;p<4;++p) if (pm[p]<pm[s0]) s0=p;
-        int s1=-1; for (int p=0;p<4;++p){ if(p==s0)continue; if(s1<0||pm[p]<pm[s1]) s1=p; }
-        vals[o+2*s0]=0.f; vals[o+2*s0+1]=0.f;
-        vals[o+2*s1]=0.f; vals[o+2*s1+1]=0.f;
+  // [ilp-quant] ncu (prefill Mp=2048) proved this kernel is LOAD-LATENCY bound:
+  // ~68% of warp stalls are Long-Scoreboard (waiting on global loads), NOT the SF
+  // store and NOT register/occupancy pressure (regs=39, occ=98%). With one
+  // independent load-group per thread, each thread issues its 4xint4 loads then
+  // immediately blocks on the dependent prune/amax/encode chain, so memory-level
+  // parallelism is ~1 and the load latency is never hidden. Fix = process GPT
+  // groups per thread in a GRID-STRIDE loop: adjacent threads stay contiguous
+  // (loads remain perfectly coalesced, 32 sectors/req as measured), and HOISTING
+  // all GPT load-groups before any compute gives MLP=GPT outstanding loads to
+  // overlap latency. Bit-identical: each (row,group) is fully independent and the
+  // per-group math is unchanged. grid-stride covers any (rows*sf_groups) launch.
+  const int GPT = 4;                       // groups (load-groups) in flight / thread
+  long stride = (long)gridDim.x * blockDim.x;
+  for (long base_tid = (long)blockIdx.x * blockDim.x + threadIdx.x;
+       base_tid < total; base_tid += (long)GPT * stride) {
+    // Hoisted loads: stage up to GPT independent groups into registers FIRST so
+    // their loads are all outstanding before the compute on group 0 begins.
+    float vals[GPT][SF_VEC];
+    int   row_[GPT], base_[GPT];
+    bool  act_[GPT];
+    #pragma unroll
+    for (int u = 0; u < GPT; ++u) {
+      long tid = base_tid + (long)u * stride;
+      act_[u] = (tid < total);
+      if (!act_[u]) continue;
+      int row = (int)(tid / sf_groups);
+      int g   = (int)(tid % sf_groups);
+      row_[u] = row; base_[u] = g * VEC;
+      const __nv_bfloat16* wrow = W + (size_t)row * K;
+      // 128-bit coalesced loads: VEC(32) bf16 = 64B = 4x int4. (base=g*VEC ->
+      // 16B-aligned). Across a warp these are contiguous -> full coalescing.
+      const int4* w4 = reinterpret_cast<const int4*>(wrow + base_[u]);
+      #pragma unroll
+      for (int j = 0; j < VEC / 8; ++j) {
+        int4 v = w4[j];
+        const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&v);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) vals[u][j * 8 + t] = __bfloat162float(bh[t]);
       }
     }
 
-    // Per-VEC NVFP4 scale: amax/6 rounded to ue4m3 (the SF element type).
-    float amax = 0.f;
-    for (int i = 0; i < VEC; ++i) amax = fmaxf(amax, fabsf(vals[i]));
-    float scale = ue4m3_round(amax / FP4_MAX);
-    if (scale <= 0.f) scale = ue4m3_round(1.0f / 256.0f);
-    // SF layout indexed by ELEMENT index along K (VEC consecutive elements share
-    // one slot via a stride-0 broadcast). Write at the group's first element.
-    tSF(row, base, 0) = ElementSF(scale);
+    // Compute pass: by now the GPT load-groups are (mostly) resolved in parallel.
+    #pragma unroll
+    for (int u = 0; u < GPT; ++u) {
+      if (!act_[u]) continue;
+      float* vv = vals[u];
+      int row = row_[u], base = base_[u];
 
-    // Quantize to fp4 codes, pack 2/byte (low nibble = even col).
-    for (int i = 0; i < VEC; i += 2) {
-      int c_lo = fp4_encode(vals[i]   / scale);
-      int c_hi = fp4_encode(vals[i+1] / scale);
-      int col = base + i;
-      codes[(size_t)row * (K/2) + col/2] = (uint8_t)((c_hi << 4) | (c_lo & 0xF));
+      // 2:4 prune at the compressor's granularity: LogicalElemsAPerChunk=8 (= 4
+      // fp4 PAIRS); per chunk-of-8 keep the 2 highest-|.| PAIRS, zero the other 2
+      // (whole-pair, ElemsARawPerElementAMmaRaw=2). A 32-elem SF group = 4 chunks.
+      if (PRUNE) {
+        for (int ch = 0; ch < VEC/8; ++ch) {
+          int o = ch * 8;
+          float pm[4];
+          for (int p = 0; p < 4; ++p)
+            pm[p] = fabsf(vv[o+2*p]) + fabsf(vv[o+2*p+1]);
+          int s0=0; for (int p=1;p<4;++p) if (pm[p]<pm[s0]) s0=p;
+          int s1=-1; for (int p=0;p<4;++p){ if(p==s0)continue; if(s1<0||pm[p]<pm[s1]) s1=p; }
+          vv[o+2*s0]=0.f; vv[o+2*s0+1]=0.f;
+          vv[o+2*s1]=0.f; vv[o+2*s1+1]=0.f;
+        }
+      }
+
+      // Per-VEC NVFP4 scale: amax/6 rounded to ue4m3 (the SF element type).
+      float amax = 0.f;
+      for (int i = 0; i < VEC; ++i) amax = fmaxf(amax, fabsf(vv[i]));
+      float scale = ue4m3_round(amax / FP4_MAX);
+      if (scale <= 0.f) scale = ue4m3_round(1.0f / 256.0f);
+      // SF layout indexed by ELEMENT index along K (VEC consecutive elements share
+      // one slot via a stride-0 broadcast). Write at the group's first element.
+      tSF(row, base, 0) = ElementSF(scale);
+
+      // Quantize to fp4 codes, pack 2/byte (low nibble = even col).
+      for (int i = 0; i < VEC; i += 2) {
+        int c_lo = fp4_encode(vv[i]   / scale);
+        int c_hi = fp4_encode(vv[i+1] / scale);
+        int col = base + i;
+        codes[(size_t)row * (K/2) + col/2] = (uint8_t)((c_hi << 4) | (c_lo & 0xF));
+      }
     }
-  }  // for g
+  }  // grid-stride over groups
 }
 
 // Decode NVFP4 (codes [rows,K/2] + swizzled SF) back to dense BF16 [rows,K].
@@ -664,7 +785,17 @@ std::vector<torch::Tensor> quantize_nvfp4(torch::Tensor W, int64_t mn_other,
   auto sf    = torch::zeros({sf_numel}, opts8);
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  int blk = 128; int grd = (rows + blk - 1) / blk;   // one thread per row
+  // [ilp-quant] grid over (rows * SF-groups), but each thread processes GPT(=4)
+  // groups via a grid-stride loop to expose load-level parallelism (the kernel is
+  // load-latency bound; see quant_nvfp4_sf_kernel). Shrink the grid by GPT so the
+  // loop iterates; the kernel's grid-stride still covers any launch exactly. At
+  // tiny decode rows (rows*groups small) GPT just means fewer-but-busier threads,
+  // still far above the rows<=8 saturation point. Keep >=1 block.
+  const int GPT = 4;   // MUST match the GPT in quant_nvfp4_sf_kernel
+  int64_t total_g = (int64_t)rows * (K / SF_VEC);
+  int blk = 256;
+  int64_t need_threads = (total_g + GPT - 1) / GPT;
+  int grd = (int)((need_threads + blk - 1) / blk); if (grd < 1) grd = 1;
   if (is_a) {
     if (prune)
       quant_nvfp4_sf_kernel<true,true><<<grd,blk,0,stream>>>(
@@ -685,7 +816,10 @@ std::vector<torch::Tensor> quantize_nvfp4(torch::Tensor W, int64_t mn_other,
           codes.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>());
   }
   C10_CUDA_CHECK(cudaGetLastError());
-  C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+  // [capture-safe] no host sync here: quantize_nvfp4 enqueues on the current stream; the
+  // downstream sparse_gemm_2of4 runs on the SAME stream, so stream-ordering
+  // guarantees the codes/sf are ready. A cudaStreamSynchronize here is illegal
+  // during CUDA-graph capture (cudaErrorStreamCaptureInvalidated).
   return {codes, sf};
 }
 
@@ -698,7 +832,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "M2a: dense 2:4-masked NVFP4 A -> (A_comp, E) in CUTLASS Sm120 layout");
   m.def("sparse_gemm_2of4", &nvfp4_2of4::sparse_gemm_2of4,
         "M2b: Sm120 2:4 NVFP4 block-scaled GEMM (A_comp,E,SFA)x(B,SFB)->BF16 D");
-  m.def("sf_vec_size", &nvfp4_2of4::sf_vec_size_py, "scale-factor vector size (16)");
+  m.def("sf_vec_size", &nvfp4_2of4::sf_vec_size_py,
+        "sparse scale-factor vector size (32 logical elems / scale)");
   m.def("quantize_nvfp4", &nvfp4_2of4::quantize_nvfp4,
         "BF16 [rows,K] -> (fp4 codes [rows,K/2], SF swizzled); is_a/prune flags");
   m.def("dequant_nvfp4", &nvfp4_2of4::dequant_nvfp4,

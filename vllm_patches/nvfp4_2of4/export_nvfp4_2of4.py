@@ -13,8 +13,9 @@ the GEMM, so the artifacts are consumable by the serving GEMM by construction.
 Operand roles: the sparse MMA compresses the LEFT (A) operand. A served Linear
 computes Y = X @ Wt with W:[N_out, K_in]. We put the WEIGHT on the sparse A side
 (A=[N_out, K_in], GEMM "M"=N_out) and the ACTIVATION on the dense B side
-(B=[M_tok, K_in], read column-major). GEMM dims: M=N_out, N=M_tok, K=K_in;
-D[N_out, M_tok], which the Linear transposes back to [M_tok, N_out].
+(B=[M_tok, K_in], read column-major). GEMM dims: M=N_out, N=M_tok, K=K_in.
+[no-transpose] The epilogue emits D ColumnMajor over (N_out, M_tok), i.e. the
+returned tensor is already [M_tok, N_out] row-major -- no transpose needed.
 
 Usage (inside the dgx-vllm container, ext built):
   python3 export_nvfp4_2of4.py --out /d/artifacts --n 4096 --k 4096
@@ -95,12 +96,13 @@ def main():
     X = (torch.randn(M, K, device=dev) * 0.5).to(torch.bfloat16)
     B_codes, SFB = ext.quantize_nvfp4(X, N, False, False)   # codes [M,K/2], SFB swizzled
 
-    # Sparse GEMM: M=N_out, N=M_tok, K=K_in -> D[N_out, M_tok].
+    # Sparse GEMM: M=N_out, N=M_tok, K=K_in. [no-transpose] the epilogue emits D
+    # ColumnMajor -> the returned tensor is [M_tok, N_out] row-major.
     D = ext.sparse_gemm_2of4(A_comp_l, E_l, SFA_l, B_codes.contiguous(), SFB, N, M, K)
 
     # Dense reference: decode the SAME served bits and matmul.
     Xq = ext.dequant_nvfp4(B_codes.contiguous(), SFB, M, N, K, False)  # [M,K] bf16
-    ref = (Wq_l.float() @ Xq.float().t()).to(torch.bfloat16)           # [N_out, M_tok]
+    ref = (Xq.float() @ Wq_l.float().t()).to(torch.bfloat16)           # [M_tok, N_out]
 
     rel = rel_l2(D, ref)
     ok = rel < 0.05
@@ -127,7 +129,7 @@ def main():
         qi = ((gg / se).reshape(-1, 1) - signed.view(1, -1)).abs().argmin(-1)
         return (signed[qi].reshape(n, k // vec, vec) * se).reshape(n, k)
 
-    ref_t = (tnv(W, True).float() @ tnv(X, False).float().t())
+    ref_t = (tnv(X, False).float() @ tnv(W, True).float().t())  # [M_tok, N_out]
     rel_t = rel_l2(D, ref_t)
     print(f"[roundtrip] relL2(sparse_gemm  vs  INDEPENDENT torch NVFP4)  = {rel_t:.4e}"
           f"  {'PASS (<0.06)' if rel_t < 0.06 else 'FAIL'}")

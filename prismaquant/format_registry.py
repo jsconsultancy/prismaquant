@@ -693,9 +693,9 @@ register_format(FormatSpec(
 # scale). The mxf4nvf4 sparse MMA runs ~1 PFLOP (2x dense) -> 2x prefill; the
 # ~3.0/4.0 weight+meta byte ratio -> ~1.25-1.3x decode. 50% structured pruning
 # is lossy, so the allocator should assign this only to the least-sensitive
-# Linears (KL-guarded). exportable_to_vllm=False until the sparse mma.sp serving
-# kernel lands (see prismaquant/sparse_nvfp4.py + docs/gb10-lowbit-sparse-
-# optimization.md).
+# Linears (KL-guarded). exportable_to_vllm=True: the sparse mma.sp serving
+# kernel landed in the vllm_patches/nvfp4_2of4 overlay image (see
+# prismaquant/sparse_nvfp4.py + docs/gb10-lowbit-sparse-optimization.md).
 register_format(FormatSpec(
     name="NVFP4_2of4",
     # GPU-validated on GB10 sm_121a (M2 roundtrip relL2 1.6e-3 vs dense-NVFP4
