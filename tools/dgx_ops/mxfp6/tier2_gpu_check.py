@@ -30,10 +30,16 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_dequant import (
     dequant_mxfp6,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (
-    fused_experts_mxfp6,
-    invoke_fused_moe_mxfp6_kernel,
-)
+try:
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+        fused_experts_mxfp6,
+        invoke_fused_moe_mxfp6_kernel,
+    )
+except ImportError:  # g5 in-tree layout: MoE modules live under compressed_tensors_moe/
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.mxfp6_fused_moe_triton import (  # noqa: E501
+        fused_experts_mxfp6,
+        invoke_fused_moe_mxfp6_kernel,
+    )
 from vllm.triton_utils import tl
 
 from prismaquant.export_native_compressed import quantize_dequantize_mxfp6_packed
@@ -151,9 +157,14 @@ def part3_codes8_matches_packed():
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_dequant import (  # noqa: E501
         repack_fp6_to_codes,
     )
-    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
-        fused_experts_mxfp6,
-    )
+    try:
+        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+            fused_experts_mxfp6,
+        )
+    except ImportError:  # g5 in-tree layout: MoE modules live under compressed_tensors_moe/
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.mxfp6_fused_moe_triton import (  # noqa: E501
+            fused_experts_mxfp6,
+        )
     E, H, I = 8, 256, 96
     torch.manual_seed(303)
     W13 = torch.randn(E, 2 * I, H) * 0.6

@@ -48,7 +48,25 @@ def _load_scheme_class():
     raise FileNotFoundError("scheme file compressed_tensors_w4a4_2of4_nvfp4.py not found")
 
 
-CompressedTensorsW4A4Sparse2of4Nvfp4 = _load_scheme_class()
+def _resolve_scheme_class():
+    """In-tree-first import.
+
+    On g5+ images the scheme ships inside vLLM's `schemes` package and its
+    custom op is registered at import time; importing it from there (instead of
+    exec-loading the patch file again) avoids a double torch.library
+    registration. Falls back to the exec-based load for the pre-image / overlay
+    E2E, where the scheme lives only in the patch dir.
+    """
+    try:
+        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_2of4_nvfp4 import (  # noqa: E501
+            CompressedTensorsW4A4Sparse2of4Nvfp4 as _InTree,
+        )
+        return _InTree
+    except ImportError:
+        return _load_scheme_class()
+
+
+CompressedTensorsW4A4Sparse2of4Nvfp4 = _resolve_scheme_class()
 
 
 def rel_l2(a, b):

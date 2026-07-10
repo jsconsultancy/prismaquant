@@ -23,10 +23,16 @@ import torch
 
 sys.path.insert(0, "/repo")
 
-from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
-    fused_experts_mxfp6,
-    _mxfp6_moe_config,
-)
+try:
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+        fused_experts_mxfp6,
+        _mxfp6_moe_config,
+    )
+except ImportError:  # g5 in-tree layout: MoE modules live under compressed_tensors_moe/
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.mxfp6_fused_moe_triton import (  # noqa: E501
+        fused_experts_mxfp6,
+        _mxfp6_moe_config,
+    )
 
 assert torch.cuda.is_available()
 DEV = torch.device("cuda")

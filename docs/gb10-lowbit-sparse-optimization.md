@@ -64,6 +64,133 @@ Standalone sparse-NVFP4 GEMM proven on GB10 (`nvfp4bench`, CUTLASS v4.2.1):
 4. `B` dense NVFP4 + SFB (col-major, align 32).
 The vLLM CUDA extension just binds device pointers + cute layouts into `Gemm::Arguments` (no runtime compression). `pack_2of4_metadata` remains the export-side byte-budget/reference twin. No bleeding-edge blockers — compiled + validated first try.
 
+## 1.6 2026-07-10 GO — execution plan (Jason)
+
+**Decision:** proceed with the NVFP4_2of4 stack. Requirements: hardware-accelerated
+fastpath whenever remotely possible; support at BOTH locations — **PrismaAURA**
+(the quantizer/allocator inside unified PrismaQuant) and **vLLM + custom stacks**
+(serving). This **conditionally supersedes** the 2026-07-04 "2:4 is a dead end"
+verdict in `quant-roadmap-sub4bit.md`: that verdict was decode-shaped (byte-ratio
+ceiling consumed by overhead); this GO re-targets the win at **prefill/batch +
+footprint** and fixes the overheads. The verdict is retired ONLY if the Phase-3
+gate passes; if the gate fails, it stands and the stack re-archives.
+
+**Hardware truth table for 2:4 on sm_121a (researched 2026-07-10, sources in
+`docs/sparsity_2of4_vllm_spark_findings_2026-07-02.md` + PTX ISA 9.3 §9.7.15.6.3,
+CUTLASS ≥3.9, cuSPARSELt ≥0.8, SlideSparse arXiv 2603.05232):**
+
+| Precision | PTX `mma.sp` | CUTLASS SM120 kernel | cuSPARSELt SM12.1 | Verdict |
+|---|---|---|---|---|
+| FP16/BF16 | yes (sm_80+) | **none** (SM120 sparse = f8f6f4 + block-scaled only) | yes, GB10-immature (~0.5× collapse at large M, eager-only) | **do not build** — 1.78× decode ceiling but dominated by simply quantizing (dense FP8 = 2× fewer bytes, near-lossless) |
+| INT8 | yes (sm_80+) | **none** | yes | do not build (same argument, 1.6× ceiling) |
+| FP8 / MXFP8 | yes (`kind::f8f6f4` / `mxf8f6f4`, sm_120a/f) | **yes** — `sm120_blockscaled_sparse_mma_tma` (ex. 80a mxfp8→bf16) | yes (FP8-out gap in standard path) | **optional post-gate tier** (~5–5.5 bpp, 1.6× decode ceiling, measured 1.2–1.4× prefill) — Phase 4 |
+| NVFP4 | yes (`kind::mxf4nvf4`, **arch-locked sm_120a/121a**) | **yes — ours** (2.0× peak proven, relerr 0) | exists but a regression on GB10 (0.73–0.78× large-M) | **the GO format** |
+
+**Phase 0 — upstream sync (prereq: trustworthy robust-layer pinning).**
+FF `main` → `origin/main` (9b27cd8, ~120 commits, clean FF); merge into
+`spark-improvements` (conflict hotspots: `export_native_compressed.py` ours +656
+vs theirs +976, `format_registry.py`, `incremental_probe.py`); then cherry-pick
+from `origin/claude/fix-issues-4-6` (unmerged upstream): `d7d3e2c` (packed-MoE
+Fisher `h_trace` sum-then-square 5–50× inflation fix — **load-bearing for 2:4
+pinning**), `7d45bb4` (KL scope/pairing + kneedle floor), `7191a7b` (solver
+under-charge, inf-MSE priority inversion, per-expert-slice NV globals),
+`f0f80ec` (perturbed-X reservoir), `6f5760c` (all-zero-expert calib), `8588036`
+(M6 default objective → `h_trace*weight_mse`, −50% KL served A/B),
+`833b6b5`+`d392af9` (`input_global_scale` serve-time knob), `ed44077` (fla
+device priming). `6648c08` (M19 export scale-rule) last — hardest conflict.
+Upstream has ZERO 2:4 work; our stack stays unique. DSv4 expert-names item:
+already present locally (`unpacked_expert_projection_names`).
+
+**Phase 1 — serving fastpath completion (vLLM/custom-stack side).**
+**Serving-home decision (Jason, 2026-07-10): consolidate custom fastpaths into
+the KVarN fork.** Since KVarN is being finished anyway, `nvfp4_2of4` + the
+MXFP6 tiers (Tier-2 codes8 decode / Tier-3 CUTLASS W6A8 prefill) become
+first-class schemes in the KVarN fork + image — ONE custom stack instead of
+the separate derived images (`dgx-vllm-eugr-nvfp4-2of4`, `-nightly-mxfp6`).
+Shape-dispatched fastpath: decode-M → codes8 / sparse GEMM; prefill-shaped M →
+Tier-3 / sparse 2:4. That integration runs in its OWN session (MASTER-PLAN G5);
+items 1–4 below must land here first (the KVarN port consumes the committed
+STEP6 state, not the dirty tree).
+**SHIPPED 2026-07-10 (MASTER-PLAN G5 DONE):** the consolidation landed — one
+image `vllm-kvarn:sm121-5d36c05-g5` (fork branch `g5-serving-home`, commits
+`a1cf265` + `5d36c05`; STEP6 = `a73dae0`) is now the single custom-stack home
+for MXFP6 Tier-2/3 + nvfp4_2of4 + KVarN-KV + ModelOpt/AURA. The separate derived
+images (`dgx-vllm-eugr-nvfp4-2of4`, `-nightly-mxfp6`) are DELETED. All families
+validated served (`dgx:~/g5-validate/RESULTS.md`); serve flags/envs in
+`KVarN/G5-LAUNCH-MATRIX.md`. Follow-up: the image's default FlashInfer NVFP4
+fused-MoE is broken (needs `VLLM_USE_FLASHINFER_MOE_FP4=0`); cudagraph serving
+still unvalidated.
+Audit 2026-07-10: the scheme is already a true no-fallback fastpath (every shape
+→ sparse CUTLASS GEMM; compression fully offline; STEP6 custom-op work is
+capture-safe and drops the output transpose). Remaining:
+1. Update the stale diagnostics to the no-transpose layout
+   (`gpu_test_nvfp4_2of4.py:81,141`, `export_nvfp4_2of4.py:105` still assume
+   `[N_out, M_tok]`), THEN commit the STEP6 work. (S)
+2. K-divisibility guard: scheme checks K%16
+   (`compressed_tensors_w4a4_2of4_nvfp4.py:57,138`) but the kernel needs K%32
+   (`nvfp4_2of4_ext.cu:738`); align the guard and declare the physical SF
+   vector 32 in the ct config (currently `group_size:16`). (S)
+3. Fix the red test `test_sparse_nvfp4.py::test_format_registered_and_budgeted`
+   (asserts `exportable_to_vllm is False`; registry says True). (S)
+4. Kill per-forward host overhead: cache `std::getenv` (`nvfp4_2of4_ext.cu:317`)
+   and the per-shape CUTLASS plan — `can_implement`/`get_workspace_size`/
+   `initialize` re-run every call (`:346-358`). (S–M)
+5. Validate cudagraph capture + torch.compile fullgraph in a REAL vLLM decode
+   loop (currently untested beyond microbench). (M)
+6. Profile-then-decide: fuse the separate activation-quant launch into the GEMM;
+   trim the two input `.contiguous()`+bf16-cast copies (`scheme:182,86`). (M–L)
+Non-goals: TP sharding (unsupported by construction — forbid 2:4 layers under
+TP; single-Spark target); M=1 pad-to-TOK_ALIGN=8 (inherent).
+
+**Phase 2 — PrismaAURA support (quantizer side).**
+Audit: export/registry/canonicalize plumbing is complete and layout-matched;
+manual pinning works via layer_config; but the "KL-guard" exists ONLY in
+comments, 2:4 is not in the default FORMATS ladder, MoE experts are blocked by
+the profile allow-list (dense Linears only — correct for now), and the
+weight-MSE surrogate systematically OVER-predicts 2:4 damage (zeroing 50% of
+weights) so the DP pre-filters 2:4 before measured KL can rescue it.
+1. Implement the KL-guard for real: sensitivity-directed placement — candidate
+   set = bottom-K% by `h_trace × mean-sq-weight` ∩ profile-legal dense Linears;
+   first-class knob (`PIN_2OF4=auto:<pct>` or explicit layer_config list). (M)
+2. Fix the surrogate bias: route 2:4 candidates straight to the measured-KL
+   frontier (bypass the weight-MSE pre-filter), or calibrate a 2:4-specific
+   correction. (M–L)
+3. Add NVFP4_2of4 to the spark-profile FORMATS ladder; refresh the stale
+   registry comments (`format_registry.py:696,707` still say exportable=False /
+   "KL-guards"). (S)
+4. Pin-set sizing by binary search with measured tool-eval (surrogate ranks,
+   MEASUREMENT decides — evaluating-quantized-models rule).
+Note: "2:4 on robust layers avoids sparse retraining" is the design thesis
+(Neural Magic retrained because they pruned EVERY layer); it is unproven here
+until Phase 3 — treat as hypothesis, not fact.
+
+**Phase 3 — THE GATE (AGENTS.md rule 4; retires or re-affirms the 7/04 verdict).**
+Twin export on 27B/35B (identical allocation ± pinned 2:4 set) → serve BOTH with
+the `dgx-vllm-eugr-nvfp4-2of4` image → llama-benchy prefill/decode ladder conc
+1–16 + teb/TCB under the deterministic harness (prefix-cache OFF, temp 0, solo,
+n≥2 same-session + 1 fresh, provenance-stamped). **Accept:** prefill/batch
+≥1.5×, decode ≥1.0× (non-regressing), tool-eval within the noise band, size
+≤0.9×. **Fail → the 2026-07-04 dead-end verdict stands, the stack re-archives,
+stop investing.**
+
+**Phase 4 — optional post-gate extensions.**
+- FP8/MXFP8_2of4 tier via `sm120_blockscaled_sparse` (CUTLASS ex. 80a):
+  registry+codec+export S–M (the `sparsity_keep`/`meta_bits_per_param`
+  machinery generalizes), new kernel instantiation L (the `.cu` hardcodes
+  `nv_float4_t`). Only if Phase 3 passes AND the allocator shows demand for a
+  ~5 bpp sparse tier.
+- **BF16_2of4 / INT8_2of4: REJECTED** (no CUTLASS SM120 path, cuSPARSELt
+  GB10-immature, dominated by dense-FP8 quality-per-byte).
+- 397B fused-MoE 2:4 (MASTER-PLAN M1–M3, marlin_24-int4 flavor) stays a
+  SEPARATE optional track (S3 headroom only; §G fit-verdict unchanged).
+- **Joint weight + KV-cache allocation (KVarN × AURA, research):** extend the
+  probe/DP to assign per-layer KV formats (KVarN presets, e.g. k4v2_g128)
+  jointly with weight formats under one memory budget. Requires an
+  activation/KV-perturbation sensitivity signal the probe doesn't produce
+  today. Most valuable at 256K+ context on full-attention models; near-zero
+  value on hybrid-attn 397B at 32K (KV ≈ 0.5 GB total). Post-gate; adopted
+  from the external-bot AURA review (its one strategically-aligned idea).
+
 ## 2. MXFP6 — why it's slow, and the concrete fix
 
 **Diagnosis** (from `vllm_patches/mxfp6/README.md` + the MXFP3 note): fp6's

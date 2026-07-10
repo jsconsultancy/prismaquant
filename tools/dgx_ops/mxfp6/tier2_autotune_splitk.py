@@ -177,7 +177,10 @@ def run_cfg(A, wp, ws, dqT, sids, eids, npp, M, N, K, cfg, ref):
 def main():
     peak = measured_peak_gbs()
     print(f"[autotune] measured peak DRAM bandwidth: {peak:.0f} GB/s")
-    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import _mxfp6_moe_config  # noqa: E501
+    try:
+        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import _mxfp6_moe_config  # noqa: E501
+    except ImportError:  # g5 in-tree layout: MoE modules live under compressed_tensors_moe/
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.mxfp6_fused_moe_triton import _mxfp6_moe_config  # noqa: E501
     E = 8
     summary = []
     for (N, K, tag) in SHAPES:

@@ -17,9 +17,14 @@ sys.path.insert(0, "/repo")
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
-    invoke_fused_moe_mxfp6_kernel, _mxfp6_moe_config,
-)
+try:
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+        invoke_fused_moe_mxfp6_kernel, _mxfp6_moe_config,
+    )
+except ImportError:  # g5 in-tree layout: MoE modules live under compressed_tensors_moe/
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.mxfp6_fused_moe_triton import (  # noqa: E501
+        invoke_fused_moe_mxfp6_kernel, _mxfp6_moe_config,
+    )
 from vllm.triton_utils import tl
 from prismaquant.export_native_compressed import quantize_dequantize_mxfp6_packed
 

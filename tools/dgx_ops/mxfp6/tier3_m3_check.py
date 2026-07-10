@@ -42,12 +42,22 @@ sys.modules["prismaquant_mxfp6_tier3"] = ext
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_dequant import (  # noqa: E501
     dequant_mxfp6,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_tier3_moe import (  # noqa: E501
-    fused_experts_mxfp6_tier3,
-)
-from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
-    fused_experts_mxfp6,
-)
+try:
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_tier3_moe import (  # noqa: E501
+        fused_experts_mxfp6_tier3,
+    )
+except ImportError:  # g5 in-tree layout: MoE modules live under compressed_tensors_moe/
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.mxfp6_tier3_moe import (  # noqa: E501
+        fused_experts_mxfp6_tier3,
+    )
+try:
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_fused_moe_triton import (  # noqa: E501
+        fused_experts_mxfp6,
+    )
+except ImportError:  # g5 in-tree layout: MoE modules live under compressed_tensors_moe/
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.mxfp6_fused_moe_triton import (  # noqa: E501
+        fused_experts_mxfp6,
+    )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     mxfp8_e4m3_quantize,
 )
@@ -100,9 +110,14 @@ def check(E, H, I, M, top_k, on_input, seed):
     dq13 = dequant_mxfp6(wp13, ws13, "fp6_e2m3", torch.bfloat16)
     dq2 = dequant_mxfp6(wp2, ws2, "fp6_e2m3", torch.bfloat16)
 
-    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_tier3_moe import (  # noqa: E501
-        swizzle_sf_128x4,
-    )
+    try:
+        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp6_tier3_moe import (  # noqa: E501
+            swizzle_sf_128x4,
+        )
+    except ImportError:  # g5 in-tree layout: MoE modules live under compressed_tensors_moe/
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.mxfp6_tier3_moe import (  # noqa: E501
+            swizzle_sf_128x4,
+        )
     sfb13 = torch.stack([swizzle_sf_128x4(ws13[e]) for e in range(E)]).contiguous()
     sfb2 = torch.stack([swizzle_sf_128x4(ws2[e]) for e in range(E)]).contiguous()
 

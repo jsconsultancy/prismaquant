@@ -7,6 +7,18 @@ tiers selected by env knobs. On-disk artifacts are identical across tiers
 (quark `Pack_fp6` `mxfp6-{e3m2,e2m3}-pack-quantized`); the tier only changes
 the in-GPU representation and kernel.
 
+**Serving home (SHIPPED 2026-07-10, MASTER-PLAN G5):** the MXFP6 tiers now ship
+in-tree in the consolidated KVarN image `vllm-kvarn:sm121-5d36c05-g5` (fork
+branch `g5-serving-home`) — the single custom-stack home alongside nvfp4_2of4,
+KVarN-KV, and ModelOpt/AURA. The separate derived `dgx-vllm-eugr-nightly-mxfp6`
+image is DELETED. In the in-tree layout the MoE modules moved from
+`compressed_tensors/schemes/` to `compressed_tensors/compressed_tensors_moe/`
+(`mxfp6_fused_moe_triton.py`, `mxfp6_tier3_moe.py`); `mxfp6_dequant.py` and
+`mxfp6_linear_triton.py` stay under `schemes/`. Tier-3's native W6A8 grouped
+GEMM ships as the installed `prismaquant_mxfp6_tier3` wheel (no JIT/CUTLASS
+checkout needed). Serve envs (`PRISMAQUANT_MXFP6_TIER2/3=1`, the required
+`VLLM_USE_FLASHINFER_MOE_FP4=0` NVFP4-MoE workaround): `KVarN/G5-LAUNCH-MATRIX.md`.
+
 ## Tiers
 
 | Tier | knob | residency | kernel | math | best for |
@@ -53,7 +65,13 @@ bit-identical W6A16 (`tier2_gpu_check.py` part1/part3, codes8 == packed ==
 reference); Tier-3 is W6A8 so it carries a tools/MTP quality gate
 (`tier3_m3_check.py` + serve battery). CPU suite (633+) pins the repack,
 swizzle, routing, and installer/wiring contracts; GPU checks run in the
-derived image. See `tools/dgx_ops/mxfp6/README.md` for the script index.
+consolidated KVarN g5 image (`vllm-kvarn:sm121-5d36c05-g5`; formerly the derived
+`-nightly-mxfp6` image, now deleted). The check scripts import the moved MoE
+modules dual-path (try `schemes.` then `compressed_tensors_moe.`) so they run
+against both the old overlay and the new in-tree layout; wheel-based Tier-3
+variants (`tier3_m{2,3}_check_wheel.py`) import the installed
+`prismaquant_mxfp6_tier3` wheel instead of JIT-building. See
+`tools/dgx_ops/mxfp6/README.md` for the script index.
 
 ## Open generalization work
 
