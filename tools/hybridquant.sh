@@ -36,22 +36,39 @@ rm -f "$DONE" "$FAIL"
 exec > >(tee -a "$LOG") 2>&1
 echo "================ HYBRIDQUANT [$RUN_NAME] model=$MODEL recipe=$RECIPE calib=$CALIB ${CALIB_SIZE}x${CALIB_SEQ} $(date) ================"
 
+# Resolve MODEL -> container snapshot path (hub mounted at /root/.cache/huggingface).
+# MUST run BEFORE the provenance block: the old order recorded model_snapshot as ""
+# (SNAP_HOST unset yet) and the unguarded DGX copy aborted under set -u, shipping a
+# 0-byte provenance.json on both 27B exports (audit 2026-07-05).
+if [ -d "$MODEL" ]; then
+  SNAP_HOST="$MODEL"
+else
+  SNAP_HOST=$(ls -d /home/jason/.cache/huggingface/hub/$MODEL/snapshots/*/ 2>/dev/null | head -1)
+fi
+[ -n "${SNAP_HOST:-}" ] && [ -f "$SNAP_HOST/config.json" ] || { echo "[hq] cannot resolve $MODEL to a snapshot with config.json"; echo FAIL > "$FAIL"; exit 1; }
+SNAP="/root/.cache/huggingface/${SNAP_HOST#/home/jason/.cache/huggingface/hub/}"
+echo "[hq] snapshot: $SNAP_HOST"
+
 # Provenance (Jason 2026-07-04: benches/artifacts without versions are
-# worthless). Recorded up front; copied into the export at the end.
+# worthless). Recorded up front; copied into the export at the end. Now also
+# hashes model identity (config + index) so the export names its own source.
 MODELOPT_COMMIT=$(git -C /home/jason/Model-Optimizer rev-parse HEAD 2>/dev/null | cut -c1-12)
 MODELOPT_DIRTY=$(git -C /home/jason/Model-Optimizer status --porcelain 2>/dev/null | head -1)
 [ -n "$MODELOPT_DIRTY" ] && echo "[hq] WARNING: Model-Optimizer checkout is DIRTY — provenance degraded"
 CALIB_HOST=${CALIB/\/work\///home/jason/dq-runs/}
-python3 - "$RUN_NAME" > /tmp/provenance-$RUN_NAME.json <<PY
-import json, sys, hashlib, subprocess
+python3 - "$RUN_NAME" "$SNAP_HOST" > /tmp/provenance-$RUN_NAME.json <<PY
+import json, sys, hashlib, subprocess, os
 def h(p):
     try: return hashlib.sha256(open(p,'rb').read()).hexdigest()[:16]
     except Exception: return None
 def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout.strip()
+snap = sys.argv[2]
 print(json.dumps({
   "run_name": sys.argv[1],
   "date": sh("date -Is"),
-  "model_snapshot": "$SNAP_HOST" if False else "${SNAP_HOST:-}",
+  "model_snapshot": snap,
+  "model_config_sha16": h(os.path.join(snap, "config.json")),
+  "model_index_sha16": h(os.path.join(snap, "model.safetensors.index.json")),
   "recipe": "$RECIPE",
   "recipe_sha16": h("/home/jason/Model-Optimizer/modelopt_recipes/$RECIPE.yaml"),
   "modelopt_commit": "$MODELOPT_COMMIT", "modelopt_dirty": bool("""$MODELOPT_DIRTY"""),
@@ -62,16 +79,6 @@ print(json.dumps({
   "host_boot": sh("uptime -s"),
 }, indent=1))
 PY
-
-# Resolve MODEL -> container snapshot path (hub mounted at /root/.cache/huggingface)
-if [ -d "$MODEL" ]; then
-  SNAP_HOST="$MODEL"
-else
-  SNAP_HOST=$(ls -d /home/jason/.cache/huggingface/hub/$MODEL/snapshots/*/ 2>/dev/null | head -1)
-fi
-[ -n "${SNAP_HOST:-}" ] && [ -f "$SNAP_HOST/config.json" ] || { echo "[hq] cannot resolve $MODEL to a snapshot with config.json"; echo FAIL > "$FAIL"; exit 1; }
-SNAP="/root/.cache/huggingface/${SNAP_HOST#/home/jason/.cache/huggingface/hub/}"
-echo "[hq] snapshot: $SNAP_HOST"
 
 # Guards: no other GPU job; enough disk for the export (~1/3 of source)
 for c in vllm-cand vllm-bench; do
