@@ -1,0 +1,70 @@
+{
+  "schema": "prismaquant.model_structure.v1",
+  "id": "hy_v3",
+  "default_serving_profile": "vllm_packed_moe",
+  "runtime_requirements": {
+    "fast_kernel_packages": []
+  },
+  "match": {
+    "model_type": ["hy_v3"],
+    "architectures": ["HYV3*", "HyV3*", "Hunyuan*V3*"]
+  },
+  "staging": {
+    "text_only_strip_keys": [],
+    "promote_inner_model_type": false
+  },
+  "shard_regexes": {
+    "mtp_extra_linear_names": []
+  },
+  "naming": {
+    "live_to_recipe": [],
+    "recipe_to_source": [
+      {
+        "regex": "(^|\\.)mlp\\.gate\\.",
+        "replace": "\\1mlp.router.gate."
+      },
+      {
+        "regex": "(^|\\.)mlp\\.shared_experts\\.",
+        "replace": "\\1mlp.shared_mlp."
+      },
+      {
+        "regex": "(^|\\.)mlp\\.e_score_correction_bias$",
+        "replace": "\\1mlp.expert_bias"
+      }
+    ],
+    "recipe_to_vllm": []
+  },
+  "fused_groups": [
+    {
+      "target": "self_attn.qkv_proj",
+      "members": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]
+    },
+    {
+      "target": "mlp.gate_up_proj",
+      "members": ["mlp.gate_proj", "mlp.up_proj"]
+    },
+    {
+      "target": "mlp.shared_experts.gate_up_proj",
+      "members": ["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"]
+    }
+  ],
+  "packed_experts": {
+    "param_names": ["gate_up_proj", "down_proj"],
+    "module_class_names": ["HYV3Experts"],
+    "split_for_formats": ["*"],
+    "projection_splits": {
+      "gate_up_proj": ["gate_proj", "up_proj"]
+    },
+    "format_groups": [
+      ["gate_up_proj", "down_proj"],
+      ["gate_proj", "up_proj", "down_proj"],
+      ["w1", "w2", "w3"]
+    ]
+  },
+  "moe": {
+    "per_expert_regex": "re:^model[.]layers[.][0-9]+[.]mlp[.]experts[.][0-9]+[.](gate|up|down)_proj$",
+    "per_expert_mtp_regex": null
+  },
+  "passthrough_prefixes": [],
+  "pinned_names": ["lm_head", "mlp.gate", "mlp.e_score_correction_bias"]
+}

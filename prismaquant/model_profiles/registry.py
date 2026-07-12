@@ -27,6 +27,7 @@ from pathlib import Path
 from .base import ModelProfile
 from .default import DefaultProfile
 from .gemma4 import Gemma4Profile
+from .hy_v3 import HyV3Profile
 from .lfm2_moe import Lfm2MoeProfile
 from .nemotron_h import NemotronHProfile
 from .qwen3 import Qwen3Profile
@@ -48,6 +49,7 @@ _REGISTERED: list[type[ModelProfile]] = [
     Qwen3MoeProfile,  # must precede Qwen3Profile (MoE model_type includes qwen3)
     Qwen3Profile,  # original Qwen3 (dense, no MoE, no MTP) — after the 3.5 siblings
     Gemma4Profile,
+    HyV3Profile,  # Tencent Hunyuan-V3 MoE (hy_v3) — unique model_type, order-agnostic
     Lfm2MoeProfile,
     NemotronHProfile,
     MiniMaxM2Profile,
@@ -73,6 +75,7 @@ def detect_profile(model_path: str) -> ModelProfile:
     cfg_path = Path(model_path) / "config.json"
     model_type = ""
     archs: list[str] = []
+    cfg: dict | None = None
     if cfg_path.exists():
         try:
             with open(cfg_path) as f:
@@ -81,7 +84,7 @@ def detect_profile(model_path: str) -> ModelProfile:
             archs = list(cfg.get("architectures") or [])
         except (json.JSONDecodeError, OSError):
             pass
-    return _resolve(model_type, archs)
+    return _resolve(model_type, archs, cfg)
 
 
 def profile_from_config(cfg) -> ModelProfile:
@@ -96,7 +99,7 @@ def profile_from_config(cfg) -> ModelProfile:
     else:
         model_type = getattr(cfg, "model_type", "") or ""
         archs = list(getattr(cfg, "architectures", []) or [])
-    return _resolve(model_type, archs)
+    return _resolve(model_type, archs, cfg)
 
 
 def profile_from_model(model) -> ModelProfile:
@@ -105,7 +108,7 @@ def profile_from_model(model) -> ModelProfile:
     return profile_from_config(getattr(model, "config", None))
 
 
-def _resolve(model_type: str, archs: list[str]) -> ModelProfile:
+def _resolve(model_type: str, archs: list[str], cfg=None) -> ModelProfile:
     """Walk registered profile classes, instantiate the first match."""
     for cls in _REGISTERED:
         try:
@@ -121,6 +124,15 @@ def _resolve(model_type: str, archs: list[str]) -> ModelProfile:
                     # Don't let a vendoring failure block profile
                     # detection — surface via the eventual model load
                     # error instead.
+                    pass
+                # Some profiles need a checkpoint-specific numeric value
+                # (e.g. HyV3Profile learning num_hidden_layers to recognize
+                # its appended MTP layer) that a bare key string can't
+                # carry. `cfg` is whatever the caller already has on hand
+                # (dict from config.json, HF config object, or None).
+                try:
+                    inst.bind_config(cfg)
+                except Exception:
                     pass
                 return inst
         except Exception:

@@ -892,6 +892,28 @@ class ModelProfile(ABC):
         with AutoConfig / AutoModelForCausalLM. Default: no-op."""
         pass
 
+    def bind_config(self, cfg) -> None:
+        """Called once, right after construction, by `registry._resolve`
+        (mirrors `register_vendored_modeling`'s defensive post-construction
+        hook) with the raw HF config for the checkpoint being processed —
+        a dict from `config.json`, a loaded HF config object, or None if
+        unavailable at detection time.
+
+        Default: no-op. Override when a profile's naming/passthrough rules
+        depend on a checkpoint-specific numeric value the static declarative
+        spec can't express. Concretely, `HyV3Profile` uses this to learn
+        `num_hidden_layers` so it can recognize its MTP block, which is
+        appended as an EXTRA `model.layers.{num_hidden_layers}.*` entry
+        inside the body's own layer numbering (unlike Qwen3.5/DeepSeek-V4,
+        whose MTP gets a namespace-distinct `mtp.` prefix decidable from a
+        bare key string alone — `checkpoint_to_live_name` has no other way
+        to learn this).
+
+        `cfg` may be a dict or an HF config object; access it defensively
+        (`cfg.get(...)` vs `getattr(cfg, ...)`) since callers pass whichever
+        form they already have on hand."""
+        pass
+
     # ------------------------------------------------------------
     # Declarative structure graph
     # ------------------------------------------------------------

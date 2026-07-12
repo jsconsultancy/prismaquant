@@ -7,6 +7,7 @@ Exports:
   - Qwen3MoeProfile: covers Qwen3 MoE
   - Qwen3_5Profile: covers Qwen3.5 and Qwen3.6 MoE (w/ MTP)
   - Gemma4Profile: covers Gemma 4 dense + MoE multimodal
+  - HyV3Profile: covers Tencent Hunyuan-V3 MoE (hy_v3, w/ MTP)
   - detect_profile(model_path): auto-detect profile from HF config
   - register_profile(cls): register a custom profile at runtime
   - ModelGraph / ModelStructureSpec: typed model decomposition artifacts
@@ -17,6 +18,7 @@ from .base import ModelProfile
 from .default import DefaultProfile
 from .deepseek_v4 import DeepseekV4Profile
 from .gemma4 import Gemma4Profile
+from .hy_v3 import HyV3Profile
 from .lfm2_moe import Lfm2MoeProfile
 from .nemotron_h import NemotronHProfile
 from .qwen3 import Qwen3Profile
@@ -47,6 +49,7 @@ __all__ = [
     "Qwen3_5Profile",
     "Qwen3_5DenseProfile",
     "Gemma4Profile",
+    "HyV3Profile",
     "Lfm2MoeProfile",
     "NemotronHProfile",
     "detect_profile",
