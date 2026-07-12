@@ -154,3 +154,50 @@ guardrails (A4, A6, A7) that would make the NEXT quant faster to trust and the
 formula safer to generalize. Prioritize B2 and A1 — they are the two places
 where a real, currently-invisible quality or reliability problem could be
 hiding.
+
+## B4: static KV scales — root cause + fix plan (2026-07-05)
+
+**Root cause (confirmed in source, read-only):** our recipes' KV unit
+`configs/ptq/units/kv_fp8_cast.yaml` sets `*[kv]_bmm_quantizer` to FP8 with
+`use_constant_amax: true` ("FP8 KV cache with constant amax", per recipe
+metadata). Constant amax = maxbound (448 for E4M3) → scale ≡ **1.0**, and no
+`_amax` buffer is registered on the k/v bmm quantizers. Export
+(`unified_export_hf.py:991-994` → `quant_utils.py postprocess_state_dict:975`)
+emits KV scales **only** by renaming `k_bmm_quantizer._amax` →
+`k_proj.k_scale` / `v_bmm_quantizer._amax` → `v_proj.v_scale` (value = amax/448);
+with no `_amax` there is nothing to rename → checkpoint ships
+`kv_cache_quant_algo: FP8` with ZERO scale tensors. Not an export bug, not our
+dirty patch (which is Nemotron-experts/GB10-placement only) — a recipe-semantics
+consequence.
+
+**Worse than nondeterminism:** serving with `--calculate-kv-scales` derives
+non-1.0 scales from the first batch, but the quant was calibrated with the cast
+at scale 1.0 — so every serve session so far has been a slight
+calibration/serving MISMATCH on top of the session noise (K-Safety
+88/81/73/81/88 flap).
+
+**Fix (no capture hook, no requant):** bake constant scales that state what the
+recipe already assumed: add fp32 scalar tensors
+`model.layers.<N>.self_attn.k_proj.k_scale = 1.0` and
+`...v_proj.v_scale = 1.0` for every softmax-attention layer (linear_attn layers
+have no KV) to the exported safetensors + index. vLLM loads them via
+`maybe_remap_kv_scale_name` → `attn._k_scale/_v_scale` (KVarN
+`layers/quantization/kv_cache.py:104-106` prefers checkpoint scales when > 0);
+drop `--calculate-kv-scales` from all serve stanzas. Result: deterministic
+across sessions AND numerically faithful to calibration.
+
+**Execution checklist (next GPU-free window, ~30 min):**
+1. Bake script: enumerate `*.self_attn.` layers from the index; append the two
+   scalars per layer to the last shard (or a new small shard) + index entries;
+   run on prod 35B, AgentWorld, both 27B arms.
+2. Verify before serve: `verify_export.py` kv-scale detector flips to PASS.
+3. Two pre-checks in the serve smoke: (a) confirm modelopt fp8 constant amax is
+   448 (grep `use_constant_amax` handling in modelopt/torch/quantization) so
+   scale is exactly 1.0; (b) confirm our CUDA path doesn't hit the `k_scale *= 2`
+   branch in kv_cache.py (line ~109 — appears ROCm/fp8-variant-specific).
+4. Serve WITHOUT `--calculate-kv-scales`, 2× K-category runs same session +
+   1 fresh session: K-flap should collapse; then roll the flag out of prod
+   stanza and re-bench prod (n≥2).
+5. Longer-term (optional quality lever): switch recipe unit `kv_fp8_cast` →
+   calibrated KV amax so scales reflect real K/V ranges (likely small win on
+   long-context); requires requant + A/B.

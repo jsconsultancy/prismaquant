@@ -1,0 +1,105 @@
+diff --git a/examples/llm_ptq/example_utils.py b/examples/llm_ptq/example_utils.py
+index 6a225cb..9f70478 100755
+--- a/examples/llm_ptq/example_utils.py
++++ b/examples/llm_ptq/example_utils.py
+@@ -742,10 +742,16 @@ def get_model(
+             model_kwargs2.pop("max_memory", None)
+             model = from_config(hf_config, **model_kwargs2)
+ 
+-        max_memory = get_max_memory()
+-        inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
+-
+-        on_cpu = "cpu" in inferred_device_map.values()
++        import os as _os
++        _force_gib = _os.environ.get("MODELOPT_FORCE_GPU0_GIB")
++        if _force_gib and device != "cpu":
++            model_kwargs["max_memory"] = {0: f"{_force_gib}GiB"}
++            on_cpu = False
++            print(f"[gb10-patch] forcing all-on-GPU0 placement, max_memory={{0: '{_force_gib}GiB'}}")
++        else:
++            max_memory = get_max_memory()
++            inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
++            on_cpu = "cpu" in inferred_device_map.values()
+ 
+         if on_cpu:
+             for _device in max_memory:
+diff --git a/modelopt/torch/export/unified_export_hf.py b/modelopt/torch/export/unified_export_hf.py
+index 892b8c4..5e80bc5 100644
+--- a/modelopt/torch/export/unified_export_hf.py
++++ b/modelopt/torch/export/unified_export_hf.py
+@@ -625,7 +625,7 @@ def _export_quantized_weight(
+     # Check if this is a BMM-style expert weight that needs transposition
+     is_bmm_expert_weight = weight.dim() == 3 and any(
+         expert_type in type(sub_module).__name__
+-        for expert_type in ["Llama4TextExperts", "GptOssExperts"]
++        for expert_type in ["Llama4TextExperts", "GptOssExperts", "NemotronHExperts"]
+     )
+     # NVFP4StaticQuantizer + BMM-style experts: route through the static-aware
+     # ``_from_quantizer`` helper so the pinned per-block ``_amax`` (e.g. set by
+@@ -808,6 +808,16 @@ def _process_quantized_modules(
+                     modules=sub_module,
+                     quantizer_attrs=["gate_up_proj_input_quantizer", "down_proj_input_quantizer"],
+                 )
++            elif "NemotronHExperts" in type(sub_module).__name__:
++                # NemotronH BMM-style experts: up_proj + down_proj (no gate projection)
++                set_expert_quantizer_amax(
++                    modules=sub_module,
++                    quantizer_attrs=["up_proj_weight_quantizer", "down_proj_weight_quantizer"],
++                )
++                set_expert_quantizer_amax(
++                    modules=sub_module,
++                    quantizer_attrs=["up_proj_input_quantizer", "down_proj_input_quantizer"],
++                )
+                 # Export the quantized weights
+                 with fsdp2_aware_weight_update(model, sub_module, reshard=False):
+                     for weight_name in ["gate_up_proj", "down_proj"]:
+@@ -876,6 +886,17 @@ def _export_transformers_checkpoint(
+                                     modules=[linear_module],
+                                     quantizer_attrs=["input_quantizer"],
+                                 )
++                elif "QuantNemotronHExperts" in type(sub_module.experts).__name__:
++                    # NemotronH BMM-style experts: up_proj + down_proj (no gate)
++                    nemotron_linear_names = ["up_proj", "down_proj"]
++                    for linear_name in nemotron_linear_names:
++                        if hasattr(sub_module.experts, linear_name):
++                            linear_module = getattr(sub_module.experts, linear_name)
++                            if hasattr(linear_module, "input_quantizer"):
++                                set_expert_quantizer_amax(
++                                    modules=[linear_module],
++                                    quantizer_attrs=["input_quantizer"],
++                                )
+                 elif isinstance(sub_module.experts, collections.abc.Iterable):
+                     # For other MoE models (like Mixtral) with iterable experts
+                     try:
+@@ -895,6 +916,18 @@ def _export_transformers_checkpoint(
+                             f"to be updated for this model architecture. "
+                             f"Original error: {e}"
+                         ) from e
++                elif "NemotronHExperts" in type(sub_module.experts).__name__:
++                    # NemotronH BMM-style stacked experts (up_proj/down_proj as 3D Parameters).
++                    # Input amax fallback is handled via _process_quantized_modules weight path.
++                    nemotron_linear_names = ["up_proj", "down_proj"]
++                    for linear_name in nemotron_linear_names:
++                        if hasattr(sub_module.experts, linear_name):
++                            linear_module = getattr(sub_module.experts, linear_name)
++                            if hasattr(linear_module, "input_quantizer"):
++                                set_expert_quantizer_amax(
++                                    modules=[linear_module],
++                                    quantizer_attrs=["input_quantizer"],
++                                )
+                 else:
+                     # Unsupported MoE model structure
+                     raise NotImplementedError(
+diff --git a/modelopt/torch/opt/dynamic.py b/modelopt/torch/opt/dynamic.py
+index 7988f9f..0347a64 100644
+--- a/modelopt/torch/opt/dynamic.py
++++ b/modelopt/torch/opt/dynamic.py
+@@ -934,7 +934,7 @@ class _DMRegistryCls:
+         subclass with a shared forward method.
+         """
+         for nn_cls_ in self._registry:
+-            if issubclass(nn_cls, nn_cls_) and nn_cls.forward is nn_cls_.forward:
++            if isinstance(nn_cls_, type) and issubclass(nn_cls, nn_cls_) and nn_cls.forward is nn_cls_.forward:
+                 return nn_cls_
+         return None
+ 

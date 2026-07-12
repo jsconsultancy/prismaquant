@@ -1,0 +1,462 @@
+diff --git a/tests/kernels/attention/test_kvarn_hd256.py b/tests/kernels/attention/test_kvarn_hd256.py
+new file mode 100755
+index 0000000..1ffdffe
+--- /dev/null
++++ b/tests/kernels/attention/test_kvarn_hd256.py
+@@ -0,0 +1,392 @@
++#!/usr/bin/env python3
++"""KVarN head_dim-256 k4v2 kernel validation vs fp32 reference (GB10, seconds-scale).
++
++Validates the full quantized-KV chain at head_dim 256 / GQA-2 / k4v2_g128 (the
++Qwen3.5/Ornith-397B full-attention shape) against the head_dim-128 path as the
++calibrated tolerance baseline:
++
++  A. CPU pack/unpack roundtrip exactness (bits 2 and 4).
++  B. Sinkhorn(Triton) + batched RTN pack + record write -> reference dequant:
++     tensor-level quant error (K 4b, V 2b/4b), 256-vs-128 ratio gate.
++  C. Fused single-stage decode kernel vs fp32 SDPA over the dequantized KV
++     (kernel exactness), incl. a pool-resident (fp16 sink) block and uneven
++     seq_lens across a B=2 GQA-2 batch.
++  D. Split-K stage1+stage2 (LSE merge) vs single-stage kernel.
++  E. _kvarn_build_packed_kv_kernel (FA materialize path) vs reference rotated
++     dequant (the path governed by the FA scratch; scratch-cap patch target).
++
++All tensors are tiny (<=8 blocks of 128 tokens, Hk=2/Hq=4): every GPU kernel
++invocation is milliseconds; the Triton autotune sweeps dominate wall time.
++Exit code 0 = all gates pass.
++"""
++from __future__ import annotations
++
++import math
++import os
++import sys
++
++import torch
++
++os.environ.setdefault("VLLM_LOGGING_LEVEL", "WARNING")
++
++from vllm.model_executor.layers.quantization.kvarn.config import KVarNConfig
++from vllm.v1.attention.ops.kvarn_decode import (
++    _unpack_lowbit,
++    kvarn_dequant_tile_k,
++    kvarn_dequant_tile_v,
++)
++from vllm.v1.attention.ops.kvarn_store import (
++    _pack_lowbit,
++    kvarn_store_tile_k_batch_from_sinkhorn,
++    kvarn_store_tile_v_batch_from_sinkhorn,
++)
++from vllm.v1.attention.ops.triton_kvarn_decode import (
++    _kvarn_build_packed_kv_kernel,
++    _kvarn_fused_decode_kernel,
++    _kvarn_fused_decode_stage1,
++    _kvarn_fused_decode_stage2,
++    adaptive_num_kv_splits,
++)
++from vllm.v1.attention.ops.triton_kvarn_sinkhorn import kvarn_sinkhorn_triton
++
++FAILURES: list[str] = []
++
++
++def gate(name: str, ok: bool, detail: str) -> None:
++    print(f"  [{'PASS' if ok else 'FAIL'}] {name}: {detail}")
++    if not ok:
++        FAILURES.append(f"{name}: {detail}")
++
++
++def hadamard(d: int, device, dtype=torch.float32) -> torch.Tensor:
++    H = torch.ones(1, 1)
++    while H.shape[0] < d:
++        H = torch.cat([torch.cat([H, H], 1), torch.cat([H, -H], 1)], 0)
++    return (H / math.sqrt(d)).to(device=device, dtype=dtype)
++
++
++def rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
++    return ((a - b).norm() / b.norm().clamp_min(1e-12)).item()
++
++
++def max_abs(a: torch.Tensor, b: torch.Tensor) -> float:
++    return (a - b).abs().max().item()
++
++
++def cosine(a: torch.Tensor, b: torch.Tensor) -> float:
++    a, b = a.flatten().float(), b.flatten().float()
++    return (torch.dot(a, b) / (a.norm() * b.norm()).clamp_min(1e-12)).item()
++
++
++# ─── A. CPU pack/unpack roundtrip ────────────────────────────────────────────
++def test_pack_roundtrip() -> None:
++    print("[A] CPU pack/unpack roundtrip")
++    for bits in (2, 4):
++        q = torch.randint(0, 1 << bits, (7, 128), dtype=torch.int32)
++        rt = _unpack_lowbit(_pack_lowbit(q, bits), 128, bits)
++        gate(f"pack/unpack bits={bits}", bool((rt.int() == q).all()),
++             "byte-exact" if (rt.int() == q).all() else "MISMATCH")
++
++
++# ─── shared case machinery ───────────────────────────────────────────────────
++class Case:
++    def __init__(self, D: int, kbits: int, vbits: int, Hk: int = 2,
++                 qpk: int = 2, nb: int = 8, B: int = 2, seed: int = 7):
++        self.D, self.kbits, self.vbits = D, kbits, vbits
++        self.Hk, self.qpk, self.Hq = Hk, qpk, Hk * qpk
++        self.nb, self.B = nb, B
++        self.name = f"D{D}_k{kbits}v{vbits}_gqa{qpk}"
++        dtype_str = f"kvarn_k{kbits}v{vbits}_g128"
++        self.cfg = KVarNConfig.from_cache_dtype(dtype_str, D)
++        assert self.cfg.head_dim == D and self.cfg.group == 128
++        self.G = self.cfg.group
++        self.dev = torch.device("cuda")
++        g = torch.Generator(device="cpu").manual_seed(seed)
++        # Per-request full blocks in cache: req0 = nb blocks, req1 = nb - 3.
++        self.blocks_per_req = [nb, nb - 3]
++        self.seq_lens_list = [n * self.G for n in self.blocks_per_req]
++        self.n_total_blocks = sum(self.blocks_per_req)
++        T = self.n_total_blocks * self.G
++        # Realistic-ish KV: unit gaussians with per-channel scale spread (gives
++        # Sinkhorn something to normalize) + a couple of outlier channels.
++        chan_scale = torch.exp(torch.randn(self.Hk, self.D, generator=g) * 0.5)
++        chan_scale[:, ::37] *= 4.0
++        K = torch.randn(T, self.Hk, self.D, generator=g) * chan_scale
++        V = torch.randn(T, self.Hk, self.D, generator=g) * chan_scale.roll(1, -1)
++        self.K = K.to(self.dev, torch.float16)
++        self.V = V.to(self.dev, torch.float16)
++        self.q = (torch.randn(self.B, self.Hq, self.D, generator=g)
++                  .to(self.dev, torch.float16))
++        self.scale = 1.0 / math.sqrt(D)
++        self.H32 = hadamard(D, self.dev)
++        self.H16 = self.H32.to(torch.float16)
++        # block tables: req0 -> blocks [0..nb), req1 -> [nb..nb+nb-3), pad -1
++        bt = torch.full((self.B, nb), -1, dtype=torch.int32)
++        off = 0
++        for r, n in enumerate(self.blocks_per_req):
++            bt[r, :n] = torch.arange(off, off + n, dtype=torch.int32)
++            off += n
++        self.bt = bt.to(self.dev)
++        self.sl = torch.tensor(self.seq_lens_list, dtype=torch.int32,
++                               device=self.dev)
++        # pool: slot 0 holds req0/block0 as an fp16 (rotated) sink block
++        self.pool_block_id = 0
++        self.b2s = torch.full((self.n_total_blocks,), -1, dtype=torch.int32,
++                              device=self.dev)
++        self.b2s[self.pool_block_id] = 0
++
++    def quantize(self) -> None:
++        """Rotate, Sinkhorn(Triton), batched RTN pack, write cache records."""
++        cfg, G, D, Hk = self.cfg, self.G, self.D, self.Hk
++        T = self.K.shape[0]
++        nbt = self.n_total_blocks
++        K_rot = (self.K.reshape(-1, D) @ self.H16).view(T, Hk, D)
++        V_rot = (self.V.reshape(-1, D) @ self.H16).view(T, Hk, D)
++        # per-(block, head) tiles: K [N, D, G] channel-major, V [N, G, D]
++        K_tiles = (K_rot.view(nbt, G, Hk, D).permute(0, 2, 3, 1)
++                   .reshape(nbt * Hk, D, G).contiguous().float())
++        V_tiles = (V_rot.view(nbt, G, Hk, D).permute(0, 2, 1, 3)
++                   .reshape(nbt * Hk, G, D).contiguous().float())
++        # Non-square (D=256) requires separate K/V launches; identical math for
++        # the square case (production fuses them, order-only difference).
++        kbal, ksc, ksr = kvarn_sinkhorn_triton(K_tiles, iterations=cfg.sinkhorn_iters)
++        vbal, vsc, vsr = kvarn_sinkhorn_triton(V_tiles, iterations=cfg.sinkhorn_iters)
++        K_out = kvarn_store_tile_k_batch_from_sinkhorn(kbal, ksc, ksr, bits=cfg.key_bits)
++        V_out = kvarn_store_tile_v_batch_from_sinkhorn(vbal, vsc, vsr, bits=cfg.value_bits)
++        cache = torch.zeros(nbt, Hk, cfg.tile_bytes_aligned, dtype=torch.uint8,
++                            device=self.dev)
++        for b in range(nbt):
++            for h in range(Hk):
++                i, flat = b * Hk + h, cache[b, h]
++                flat[cfg.k_packed_offset:cfg.k_packed_offset + cfg.k_packed_bytes] = \
++                    K_out["q_packed_uint8"][i].reshape(-1)
++                flat[cfg.k_s_col_offset:cfg.k_s_col_offset + D * 2].view(torch.float16)[:] = K_out["s_col_K"][i]
++                flat[cfg.k_zp_offset:cfg.k_zp_offset + D * 2].view(torch.float16)[:] = K_out["zp_K"][i]
++                flat[cfg.k_s_row_offset:cfg.k_s_row_offset + G * 2].view(torch.float16)[:] = K_out["s_row_K"][i]
++                flat[cfg.v_packed_offset:cfg.v_packed_offset + cfg.v_packed_bytes] = \
++                    V_out["q_packed_uint8"][i].reshape(-1)
++                flat[cfg.v_s_col_offset:cfg.v_s_col_offset + D * 2].view(torch.float16)[:] = V_out["s_col_V"][i]
++                flat[cfg.v_s_row_offset:cfg.v_s_row_offset + G * 2].view(torch.float16)[:] = V_out["s_row_V"][i]
++                flat[cfg.v_zp_offset:cfg.v_zp_offset + G * 2].view(torch.float16)[:] = V_out["zp_V"][i]
++        self.cache = cache
++        # pool holds the ROTATED fp16 block (as do_kv_cache_update stores it)
++        self.pool_k = torch.zeros(1, G, Hk, D, dtype=torch.float16, device=self.dev)
++        self.pool_v = torch.zeros_like(self.pool_k)
++        pb = self.pool_block_id
++        self.pool_k[0] = K_rot[pb * G:(pb + 1) * G]
++        self.pool_v[0] = V_rot[pb * G:(pb + 1) * G]
++
++    def dequant_reference(self) -> tuple[torch.Tensor, torch.Tensor]:
++        """Reference dequant of every cache block -> unrotated fp32 [T, Hk, D].
++        Pool-resident blocks use the exact rotated-fp16 pool contents."""
++        cfg, G, D, Hk = self.cfg, self.G, self.D, self.Hk
++        T = self.n_total_blocks * G
++        K_deq = torch.empty(T, Hk, D, device=self.dev)
++        V_deq = torch.empty_like(K_deq)
++        pk = 8 // cfg.key_bits
++        pv = 8 // cfg.value_bits
++        for b in range(self.n_total_blocks):
++            for h in range(Hk):
++                if b == self.pool_block_id:
++                    K_deq[b * G:(b + 1) * G, h] = self.pool_k[0, :, h].float() @ self.H32
++                    V_deq[b * G:(b + 1) * G, h] = self.pool_v[0, :, h].float() @ self.H32
++                    continue
++                flat = self.cache[b, h]
++                k_packed = flat[cfg.k_packed_offset:cfg.k_packed_offset + cfg.k_packed_bytes].view(D, G // pk)
++                s_col_K = flat[cfg.k_s_col_offset:cfg.k_s_col_offset + D * 2].view(torch.float16)
++                zp_K = flat[cfg.k_zp_offset:cfg.k_zp_offset + D * 2].view(torch.float16)
++                s_row_K = flat[cfg.k_s_row_offset:cfg.k_s_row_offset + G * 2].view(torch.float16)
++                K_rot_DG = kvarn_dequant_tile_k(k_packed, s_col_K, zp_K, s_row_K,
++                                                group=G, bits=cfg.key_bits)
++                K_deq[b * G:(b + 1) * G, h] = K_rot_DG.T @ self.H32
++                v_packed = flat[cfg.v_packed_offset:cfg.v_packed_offset + cfg.v_packed_bytes].view(G, D // pv)
++                s_col_V = flat[cfg.v_s_col_offset:cfg.v_s_col_offset + D * 2].view(torch.float16)
++                s_row_V = flat[cfg.v_s_row_offset:cfg.v_s_row_offset + G * 2].view(torch.float16)
++                zp_V = flat[cfg.v_zp_offset:cfg.v_zp_offset + G * 2].view(torch.float16)
++                V_rot_GD = kvarn_dequant_tile_v(v_packed, s_col_V, s_row_V, zp_V,
++                                                head_dim=D, bits=cfg.value_bits)
++                V_deq[b * G:(b + 1) * G, h] = V_rot_GD @ self.H32
++        return K_deq, V_deq
++
++    def ref_sdpa(self, K_src: torch.Tensor, V_src: torch.Tensor) -> torch.Tensor:
++        """fp32 per-head SDPA over the given context tensors -> [B, Hq, D]."""
++        out = torch.empty(self.B, self.Hq, self.D, device=self.dev)
++        qf = self.q.float()
++        for r in range(self.B):
++            blocks = self.bt[r, :self.blocks_per_req[r]].tolist()
++            rows = torch.cat([torch.arange(b * self.G, (b + 1) * self.G)
++                              for b in blocks]).to(self.dev)
++            Kr, Vr = K_src[rows], V_src[rows]          # [ctx, Hk, D] fp32
++            for h in range(self.Hq):
++                kh = h // self.qpk
++                s = (Kr[:, kh, :] @ qf[r, h]) * self.scale
++                p = torch.softmax(s, dim=0)
++                out[r, h] = p @ Vr[:, kh, :]
++        return out
++
++    def _common(self) -> dict:
++        cfg = self.cfg
++        qpk_pad = 1 << (self.qpk - 1).bit_length() if self.qpk > 1 else 1
++        return dict(
++            MAX_BLOCKS_PER_REQ=self.nb, D=self.D, GROUP=self.G,
++            Q_PER_KV=self.qpk, Q_PER_KV_PAD=qpk_pad, SLIDING_WINDOW=0,
++            K_BITS=cfg.key_bits, V_BITS=cfg.value_bits,
++            NUM_BLOCKS_LOOKUP=self.n_total_blocks,
++            K_PACKED_OFFSET=cfg.k_packed_offset, K_S_COL_OFFSET=cfg.k_s_col_offset,
++            K_ZP_OFFSET=cfg.k_zp_offset, K_S_ROW_OFFSET=cfg.k_s_row_offset,
++            V_PACKED_OFFSET=cfg.v_packed_offset, V_S_COL_OFFSET=cfg.v_s_col_offset,
++            V_S_ROW_OFFSET=cfg.v_s_row_offset, V_ZP_OFFSET=cfg.v_zp_offset,
++            VQ_INDIRECT=False,
++        )
++
++    def run_fused(self) -> torch.Tensor:
++        B, Hq, Hk, D = self.B, self.Hq, self.Hk, self.D
++        q_rot = (self.q.reshape(-1, D) @ self.H16).view(B, Hq, D)
++        out = torch.zeros_like(q_rot)
++        _kvarn_fused_decode_kernel[(B, Hk)](
++            q_rot, self.sl, self.bt, self.sl, self.b2s, self.cache,
++            self.pool_k, self.pool_v, out, self.scale,
++            Hq * D, D, self.bt.stride(0),
++            self.cache.stride(0), self.cache.stride(1),
++            self.pool_k.stride(0), self.pool_k.stride(1), self.pool_k.stride(2),
++            Hq * D, D, **self._common(),
++        )
++        return (out.float().reshape(-1, D) @ self.H32).view(B, Hq, D)
++
++    def run_splitk(self) -> torch.Tensor:
++        B, Hq, Hk, D = self.B, self.Hq, self.Hk, self.D
++        splits = max(adaptive_num_kv_splits(self.nb), 4)
++        q_rot = (self.q.reshape(-1, D) @ self.H16).view(B, Hq, D)
++        mid_o = torch.zeros(B * Hq, splits, D, dtype=torch.float32, device=self.dev)
++        mid_lse = torch.zeros(B * Hq, splits, dtype=torch.float32, device=self.dev)
++        _kvarn_fused_decode_stage1[(B, Hk, splits)](
++            q_rot, self.sl, self.bt, self.sl, self.b2s, self.cache,
++            self.pool_k, self.pool_v, mid_o, mid_lse, self.scale,
++            Hq * D, D, self.bt.stride(0),
++            self.cache.stride(0), self.cache.stride(1),
++            self.pool_k.stride(0), self.pool_k.stride(1), self.pool_k.stride(2),
++            mid_o.stride(0), mid_o.stride(1), mid_lse.stride(0),
++            NUM_KV_SPLITS=splits, HQ=Hq, **self._common(),
++        )
++        out2d = torch.zeros(B * Hq, D, dtype=torch.float16, device=self.dev)
++        _kvarn_fused_decode_stage2[(B * Hq,)](
++            mid_o, mid_lse, out2d,
++            mid_o.stride(0), mid_o.stride(1), mid_lse.stride(0),
++            out2d.stride(0), D=D, NUM_KV_SPLITS=splits, num_warps=2,
++        )
++        return (out2d.float() @ self.H32).view(B, Hq, D)
++
++    def run_build_packed(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Run the FA materialize kernel; returns (K_packed, V_packed, cu_k)."""
++        B, Hk, D, G = self.B, self.Hk, self.D, self.G
++        cfg = self.cfg
++        cu_k = torch.zeros(B + 1, dtype=torch.int32, device=self.dev)
++        cu_k[1:] = torch.cumsum(self.sl, 0)
++        total_k = int(cu_k[-1])
++        K_packed = torch.zeros(total_k, Hk, D, dtype=torch.float16, device=self.dev)
++        V_packed = torch.zeros_like(K_packed)
++        _kvarn_build_packed_kv_kernel[(B * self.nb, Hk)](
++            self.bt, self.sl, cu_k, self.b2s, self.cache,
++            self.pool_k, self.pool_v, K_packed, V_packed,
++            self.bt.stride(0), self.cache.stride(0), self.cache.stride(1),
++            self.pool_k.stride(0), self.pool_k.stride(1), self.pool_k.stride(2),
++            K_packed.stride(0), K_packed.stride(1),
++            MAX_BLOCKS_PER_REQ=self.nb, D=D, GROUP=G,
++            K_BITS=cfg.key_bits, V_BITS=cfg.value_bits,
++            NUM_BLOCKS_LOOKUP=self.n_total_blocks,
++            K_PACKED_OFFSET=cfg.k_packed_offset, K_S_COL_OFFSET=cfg.k_s_col_offset,
++            K_ZP_OFFSET=cfg.k_zp_offset, K_S_ROW_OFFSET=cfg.k_s_row_offset,
++            V_PACKED_OFFSET=cfg.v_packed_offset, V_S_COL_OFFSET=cfg.v_s_col_offset,
++            V_S_ROW_OFFSET=cfg.v_s_row_offset, V_ZP_OFFSET=cfg.v_zp_offset,
++            num_warps=4, num_stages=2,
++        )
++        return K_packed, V_packed, cu_k
++
++
++def run_case(c: Case) -> dict:
++    print(f"[case {c.name}] blocks/req={c.blocks_per_req} Hq/Hk={c.Hq}/{c.Hk} "
++          f"tile_bytes={c.cfg.tile_bytes} aligned={c.cfg.tile_bytes_aligned}")
++    c.quantize()
++    K_deq, V_deq = c.dequant_reference()
++
++    m: dict[str, float] = {}
++    # B: tensor-level quant error (excluding the exact pool block)
++    G = c.G
++    nonpool = torch.arange(G, c.n_total_blocks * G, device=c.dev)
++    m["k_rel"] = rel_l2(K_deq[nonpool], c.K[nonpool].float())
++    m["v_rel"] = rel_l2(V_deq[nonpool], c.V[nonpool].float())
++    print(f"  quant roundtrip rel_l2: K={m['k_rel']:.4f} V={m['v_rel']:.4f}")
++
++    ref_deq = c.ref_sdpa(K_deq, V_deq)      # what the kernel should compute
++    ref_orig = c.ref_sdpa(c.K.float(), c.V.float())  # bf16-exact attention
++    m["quant_sdpa_rel"] = rel_l2(ref_deq, ref_orig)
++    m["quant_sdpa_cos"] = cosine(ref_deq, ref_orig)
++
++    out_fused = c.run_fused()
++    m["kernel_rel"] = rel_l2(out_fused, ref_deq)
++    m["kernel_maxabs"] = max_abs(out_fused, ref_deq)
++    print(f"  fused kernel vs ref(dequant): rel_l2={m['kernel_rel']:.5f} "
++          f"max_abs={m['kernel_maxabs']:.5f}")
++    print(f"  attention quality vs orig KV: rel_l2={m['quant_sdpa_rel']:.4f} "
++          f"cos={m['quant_sdpa_cos']:.6f}")
++
++    out_splitk = c.run_splitk()
++    m["splitk_maxabs"] = max_abs(out_splitk, out_fused)
++    print(f"  split-K vs single-stage: max_abs={m['splitk_maxabs']:.5f}")
++
++    K_p, V_p, cu_k = c.run_build_packed()
++    # reference rows in rotated frame, per request order
++    rows = torch.cat([torch.arange(b * G, (b + 1) * G) for r in range(c.B)
++                      for b in c.bt[r, :c.blocks_per_req[r]].tolist()]).to(c.dev)
++    K_ref_rot = (K_deq[rows].reshape(-1, c.D) @ c.H32).view(-1, c.Hk, c.D)
++    V_ref_rot = (V_deq[rows].reshape(-1, c.D) @ c.H32).view(-1, c.Hk, c.D)
++    m["build_k_maxabs"] = max_abs(K_p.float(), K_ref_rot)
++    m["build_v_maxabs"] = max_abs(V_p.float(), V_ref_rot)
++    print(f"  build_packed_kv vs ref-rot-dequant: K max_abs={m['build_k_maxabs']:.5f} "
++          f"V max_abs={m['build_v_maxabs']:.5f}")
++    return m
++
++
++def main() -> int:
++    torch.manual_seed(7)
++    assert torch.cuda.is_available()
++    print(f"device: {torch.cuda.get_device_name(0)}")
++    test_pack_roundtrip()
++
++    results: dict[tuple, dict] = {}
++    for D in (128, 256):
++        for kb, vb in ((4, 2), (4, 4)):
++            c = Case(D=D, kbits=kb, vbits=vb)
++            results[(D, kb, vb)] = run_case(c)
++            del c
++            torch.cuda.empty_cache()
++
++    print("\n=== gates (256 vs 128 baseline) ===")
++    for kb, vb in ((4, 2), (4, 4)):
++        r128, r256 = results[(128, kb, vb)], results[(256, kb, vb)]
++        tag = f"k{kb}v{vb}"
++        # kernel exactness: absolute + no worse than ~2x the 128 baseline
++        gate(f"{tag} kernel exactness @256", r256["kernel_rel"] < 0.02,
++             f"rel {r256['kernel_rel']:.5f} (128-path {r128['kernel_rel']:.5f})")
++        gate(f"{tag} kernel 256-vs-128 ratio",
++             r256["kernel_rel"] <= r128["kernel_rel"] * 2.0 + 1e-3,
++             f"{r256['kernel_rel']:.5f} <= 2x{r128['kernel_rel']:.5f}+1e-3")
++        # quant error at 256 within 1.6x of the 128 path (same-tolerance rule)
++        for key in ("k_rel", "v_rel", "quant_sdpa_rel"):
++            gate(f"{tag} {key} @256 within 1.6x of 128",
++                 r256[key] <= r128[key] * 1.6 + 1e-4,
++                 f"256={r256[key]:.4f} 128={r128[key]:.4f}")
++        gate(f"{tag} split-K merge @256", r256["splitk_maxabs"] < 0.01,
++             f"max_abs {r256['splitk_maxabs']:.5f}")
++        gate(f"{tag} packed-KV build @256",
++             max(r256["build_k_maxabs"], r256["build_v_maxabs"]) < 0.01,
++             f"K {r256['build_k_maxabs']:.5f} V {r256['build_v_maxabs']:.5f}")
++
++    print(f"\n{'ALL GATES PASS' if not FAILURES else 'FAILURES: ' + str(len(FAILURES))}")
++    for f in FAILURES:
++        print(f"  FAIL {f}")
++    return 1 if FAILURES else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/vllm/v1/attention/backends/kvarn_attn.py b/vllm/v1/attention/backends/kvarn_attn.py
+index 357800c..e5d1143 100644
+--- a/vllm/v1/attention/backends/kvarn_attn.py
++++ b/vllm/v1/attention/backends/kvarn_attn.py
+@@ -94,6 +94,37 @@ def _build_hadamard(d: int, device: torch.device) -> torch.Tensor:
+     return _hadamard_cached(d, str(torch.device(device)))
+ 
+ 
++def _fa_scratch_rows(max_num_seqs: int, max_model_len: int) -> int:
++    """Rows (tokens) of the shared fp16 FA materialize scratch (_fa_K/V_buf).
++
++    Default sizing (env unset) is IDENTICAL to the original hardcoded logic:
++    the batch-sum bound (max_num_seqs * max_model_len) is capped at 262144
++    tokens but never drops below max_model_len, so a single request
++    materializing its full context always fits.
++
++    That max_model_len floor is an OOM class on unified-memory boxes (GB10 /
++    DGX Spark) at long context: the scratch is fp16 K+V = 4 * Hk * D bytes
++    per token per (D, Hk) group — e.g. Hk=8, D=256 at max_model_len 1M is
++    ~8.6 GiB charged against a 128 GiB unified pool (the "additional memory
++    patch" failure class from the KVarN-on-Spark forum threads).
++
++    KVARN_FA_SCRATCH_CAP_TOKENS, when set, is a TRUE cap: the scratch never
++    exceeds it even when max_model_len is larger. Correctness is preserved —
++    a multi-query batch whose total cached KV exceeds the scratch routes to
++    ``_decode_path_slow`` in ``_cached_multiquery_path`` (correct, slow), and
++    the hot decode paths (single-token fused kernel, fused spec-verify) never
++    touch this scratch. The tradeoff: chunked-prefill CONTINUATIONS beyond
++    the cap fall to the slow gather until a windowed-KV chunked FA path with
++    LSE merge lands (follow-up; see a3refaat's fix-kvarn-dense-fa-scratch-cap
++    mod for the reference implementation). Floor 4096 keeps tiny caps safe.
++    """
++    demand = max(max_num_seqs * max_model_len, max_model_len)
++    env = os.environ.get("KVARN_FA_SCRATCH_CAP_TOKENS", "")
++    if env:
++        return max(min(demand, int(env)), 4096)
++    return max(min(demand, 262144), max_model_len, 4096)
++
++
+ def _sinkhorn_pack_kv(K_tiles, V_tiles, cfg):
+     """Sinkhorn-balance + pack a batch of K and V tiles into int4 stores.
+ 
+@@ -1166,14 +1197,13 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
+         # FA packed K/V scratch holds the total KV tokens attended in ONE
+         # decode step (= sum of the batch's context lengths). The theoretical
+         # bound max_num_seqs * max_model_len is pathological (e.g. 256×8192 =
+-        # 2.1M tokens ≈ 8.6 GB) and would starve the actual KV cache. Cap it at
+-        # FA_SCRATCH_CAP tokens (~1 GB of fp16 K+V) — enough for typical
+-        # serving and for the bench (single request up to max_model_len). The
+-        # scratch is per-step, shared across all layers, allocated ONCE.
+-        FA_SCRATCH_CAP = 262144
+-        fa_rows = max(min(self._max_num_seqs * self._max_model_len,
+-                          FA_SCRATCH_CAP),
+-                      self._max_model_len, 4096)
++        # 2.1M tokens ≈ 8.6 GB) and would starve the actual KV cache. Default
++        # cap 262144 tokens (~1 GB of fp16 K+V at Hk=2/D=128) — enough for
++        # typical serving and for the bench (single request up to
++        # max_model_len). KVARN_FA_SCRATCH_CAP_TOKENS makes the cap absolute
++        # (unified-memory long-context deployments; see _fa_scratch_rows).
++        # The scratch is per-step, shared across all layers, allocated ONCE.
++        fa_rows = _fa_scratch_rows(self._max_num_seqs, self._max_model_len)
+         cls = type(self)
+         # Key the shared decode scratch by (device, D, Hk), NOT device alone:
+         # heterogeneous-head models (e.g. Gemma-4: 256-dim/16-kv sliding layers +

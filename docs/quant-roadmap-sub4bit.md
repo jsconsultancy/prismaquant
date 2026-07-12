@@ -102,6 +102,15 @@ against a vLLM that dropped the plumbing = permanent divergence tax for a
 losing format. → Do NOT invest further; `vllm_patches/nvfp4_2of4` is archive
 material (keep committed for the record, do not extend).
 
+**2026-07-10 (Jason): conditionally SUPERSEDED — GO on NVFP4_2of4.** Re-targeted
+at prefill/batch + footprint (not single-stream decode); the fastpath gaps that
+consumed the byte-ratio win (per-forward host CUTLASS setup, unfused activation
+quant, getenv in hot path) are being fixed, and PrismaAURA gets a real KL-guard +
+measured-KL routing. Decisive twin A/B gate defined in
+`gb10-lowbit-sparse-optimization.md` §1.6 (accept: prefill ≥1.5×, decode ≥1.0×,
+tool-eval within noise, size ≤0.9×). **If the gate fails, this dead-end verdict
+stands and the stack re-archives.**
+
 **Reframe: what sub-4 is FOR on a 121 GB box.** On the 35B, 4.87→3.8 bpp saves
 ~4-5 GB — marginal (KVarN KV's 1.56× gives more headroom). Sub-4's real value
 is **fitting the next model class up**: a 70-100B-A~10B MoE at ~3.6-4.0 bpp
