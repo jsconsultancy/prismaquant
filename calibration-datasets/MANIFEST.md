@@ -13,7 +13,10 @@ provenance hole (Jason, 2026-07-04).
 | diverse-v2.jsonl | 4472dd7e096d6182 | 4.1 MB | 27B HybridQuant dv2 re-runs (June 29-30) |
 | diverse-v3.1.jsonl | 5aa053aafae9b6db | 4.1 MB | v3 iteration (superseded) |
 | diverse-v3.2.jsonl | 8cea4360d2f7bfe2 | 4.0 MB | PrismaQuant v3.2 35B run; leakage-audited (12-gram vs bench); q27b diverse arm A/B (2026-07-04) |
+| diverse-v4.jsonl | 0cc0f6b0e7601b90 | 5.0 MB | **most tool-call-dense corpus** (2026-07-12): 257 rows, `"parameters"`=2189, tool_call=1757, `<tool`=1673, assistant=781 (vs v3.2 657/1020/918/520). Built as the agentic/function-calling calibration; staged for the **Hy3 tool-call A/B** vs opencode-v1. `__manifest__` row 0 = `{"version":"diverse-v4"}`. |
 | calib-w4a4.jsonl | e6469c11dc7466b4 | 3.1 MB | June w4a4 experiments |
+
+**Schema note (verified 2026-07-12):** diverse-v2…v4 are `{"text": ...}` per row (modelopt-compatible) EXCEPT **row 0 is a `{"__manifest__": {"version": ...}}` header** that has no `text` key. Strip row 0 (or make the loader skip a row lacking `text`) before feeding `hf_ptq.py` — otherwise the first calib sample errors. opencode-v1 / diverse-v1* have no header row.
 
 Builders: tools/build_diverse_calibration*.py, ~/build-opencode-calib.py (DGX).
 Rebuilds are APPROXIMATE (streaming filters over drifting HF datasets) — cite
