@@ -1,35 +1,31 @@
 {
   "schema": "prismaquant.model_structure.v1",
   "id": "hy_v3",
-  "default_serving_profile": "vllm_packed_moe",
-  "runtime_requirements": {
-    "fast_kernel_packages": []
-  },
+  "default_serving_profile": "gguf",
   "match": {
     "model_type": ["hy_v3"],
-    "architectures": ["HYV3*", "HyV3*", "Hunyuan*V3*"]
+    "architectures": ["HYV3*"]
   },
   "staging": {
-    "text_only_strip_keys": [],
     "promote_inner_model_type": false
-  },
-  "shard_regexes": {
-    "mtp_extra_linear_names": []
   },
   "naming": {
     "live_to_recipe": [],
     "recipe_to_source": [
       {
-        "regex": "(^|\\.)mlp\\.gate\\.",
-        "replace": "\\1mlp.router.gate."
+        "regex": "^(model[.]layers[.][0-9]+[.]mlp)[.]gate[.]weight$",
+        "replace": "\\1.router.gate.weight",
+        "stop": true
       },
       {
-        "regex": "(^|\\.)mlp\\.shared_experts\\.",
-        "replace": "\\1mlp.shared_mlp."
+        "regex": "^(model[.]layers[.][0-9]+[.]mlp)[.]e_score_correction_bias$",
+        "replace": "\\1.expert_bias",
+        "stop": true
       },
       {
-        "regex": "(^|\\.)mlp\\.e_score_correction_bias$",
-        "replace": "\\1mlp.expert_bias"
+        "regex": "^(model[.]layers[.][0-9]+[.]mlp)[.]shared_experts[.]",
+        "replace": "\\1.shared_mlp.",
+        "stop": true
       }
     ],
     "recipe_to_vllm": []
@@ -45,7 +41,10 @@
     },
     {
       "target": "mlp.shared_experts.gate_up_proj",
-      "members": ["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"]
+      "members": [
+        "mlp.shared_experts.gate_proj",
+        "mlp.shared_experts.up_proj"
+      ]
     }
   ],
   "packed_experts": {
@@ -62,9 +61,8 @@
     ]
   },
   "moe": {
-    "per_expert_regex": "re:^model[.]layers[.][0-9]+[.]mlp[.]experts[.][0-9]+[.](gate|up|down)_proj$",
-    "per_expert_mtp_regex": null
+    "per_expert_regex": "re:^model[.]layers[.][0-9]+[.]mlp[.]experts[.][0-9]+[.](gate|up|down)_proj$"
   },
-  "passthrough_prefixes": [],
-  "pinned_names": ["lm_head", "mlp.gate", "mlp.e_score_correction_bias"]
+  "passthrough_prefixes": ["model.layers.80."],
+  "pinned_names": ["lm_head"]
 }
