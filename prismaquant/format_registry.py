@@ -729,20 +729,25 @@ register_format(FormatSpec(
 # kept (top-magnitude) + NVFP4-quantized; ~3.5 bpp (2 weight + 1 meta + 0.5
 # scale). The mxf4nvf4 sparse MMA runs ~1 PFLOP (2x dense) -> 2x prefill; the
 # ~3.0/4.0 weight+meta byte ratio -> ~1.25-1.3x decode. 50% structured pruning
-# is lossy, so the allocator should assign this only to the least-sensitive
-# Linears (KL-guarded). exportable_to_vllm=True: the sparse mma.sp serving
-# kernel landed in the vllm_patches/nvfp4_2of4 overlay image (see
-# prismaquant/sparse_nvfp4.py + docs/gb10-lowbit-sparse-optimization.md).
+# is lossy, so this format is assigned ONLY to the least-sensitive standalone
+# Linears, and by PINNING (prismaquant.pin_2of4), not by the allocator DP: the
+# weight-MSE surrogate over-predicts 2:4 damage and pre-filters it, so the
+# consensus pin-set (h_trace x mean_sq_weight ranking, conservative byte
+# budget) bypasses the surrogate by construction. exportable_to_vllm=True: the
+# sparse mma.sp W4A4-2of4 serving scheme is a first-class scheme in the KVarN
+# g5 fork image (vllm-kvarn:sm121-...-g5; see docs/gb10-lowbit-sparse-
+# optimization.md §1.6 + prismaquant/sparse_nvfp4.py + prismaquant/pin_2of4.py).
 register_format(FormatSpec(
     name="NVFP4_2of4",
     # GPU-validated on GB10 sm_121a (M2 roundtrip relL2 1.6e-3 vs dense-NVFP4
     # of the same 2:4-pruned weight). Export emits the CUTLASS-compressed
     # (weight_a_comp, weight_e, weight_sfa) on-disk artifacts via
     # export_native_compressed.py; served by the W4A4-2of4 sparse block-scaled
-    # GEMM in the fork-derived image dgx-vllm-eugr-nvfp4-2of4 (vllm_patches/
-    # nvfp4_2of4). Research serving bridge (derived image), not a production
-    # default; the allocator KL-guards 50% structured pruning to the least-
-    # sensitive Linears.
+    # GEMM consolidated into the KVarN g5 fork image (the separate derived
+    # images dgx-vllm-eugr-nvfp4-2of4 / -nightly-mxfp6 were deleted at G5).
+    # Research serving bridge, not a production default; placement is the
+    # sensitivity-ranked consensus pin-set (prismaquant.pin_2of4), not a
+    # (mythical) allocator KL-guard.
     exportable_to_vllm=True,
     weight_bits=4, group_size=16, scale_bits=8, scale_dtype_name="fp8_e4m3",
     weight_element_dtype="fp4_e2m1",
