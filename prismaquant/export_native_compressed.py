@@ -5077,7 +5077,93 @@ def _quantize_2d(
     raise ValueError(f"unsupported format: {fmt}")
 
 
-def _quantize_3d_packed(packed: torch.Tensor, fmt: str) -> dict[str, torch.Tensor]:
+# ---------------------------------------------------------------------------
+# [nvfp4-2of4-moe] NVFP4 2:4-sparse for the 3D packed-expert path (dense_packed
+# layout; the serving scheme recompresses per expert at load). See
+# docs/MOE-2OF4-RESEARCH.md §8 and work/KVarN-g5 TP2-2OF4-DESIGN.md.
+# ---------------------------------------------------------------------------
+def _prune_2of4_pairs_last_dim(weight: torch.Tensor) -> torch.Tensor:
+    """Zero the 2 lowest-|.| PAIRS in every contiguous chunk-of-8 along the last
+    (contraction K) dim, matching ``nvfp4_2of4_ext.cu``'s PRUNE block exactly:
+    4 fp4 PAIRS per chunk-of-8, keep the 2 highest pair-magnitude pairs, zero the
+    other 2 (whole-pair). Pure torch, so it runs on CPU and needs no ext.
+
+    Because this is the EXACT rule the serving scheme's load-time re-prune
+    (``quantize_nvfp4(prune=True)``) applies, the exported mask is idempotent
+    under that re-prune (TP2 risk R2 closed by construction), and the served
+    scheme can detect the mask structurally (>=2 zero-pairs per chunk).
+
+    Requires the last dim to be a multiple of 8 (H / I are multiples of 32 on the
+    target MoEs, so this always holds for gate/up (K=H) and down (K=I)).
+    """
+    lead = list(weight.shape[:-1])
+    k = int(weight.shape[-1])
+    if k % 8 != 0:
+        raise ValueError(f"2:4 pair prune needs last dim % 8 == 0; got K={k}")
+    chunks = weight.reshape(*lead, k // 8, 4, 2)      # 4 pairs of 2 per chunk-8
+    pair_mag = chunks.abs().sum(dim=-1)               # [..., k/8, 4]
+    keep = torch.zeros_like(pair_mag, dtype=torch.bool)
+    topk_idx = pair_mag.topk(2, dim=-1).indices       # indices of 2 largest pairs
+    keep.scatter_(-1, topk_idx, True)
+    masked = chunks * keep.unsqueeze(-1).to(chunks.dtype)
+    return masked.reshape(*lead, k)
+
+
+def quantize_dequantize_nvfp4_2of4_packed(
+    packed: torch.Tensor,
+    flip_mask: "torch.Tensor | None" = None,
+    n_sub: int = 1,
+    group_size: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dense-packed NVFP4 for a 3D `[E, M, N]` expert stack with per-(expert,
+    sub-projection) 2:4-pair masking (the recompress-at-load ``dense_packed``
+    layout; TP2 spec generalized from per-shard to per-expert).
+
+    The output is byte-identical in SHAPE and scale convention to
+    ``quantize_dequantize_nvfp4_packed`` (so the serving scheme loads it exactly
+    like dense NVFP4 MoE), but the (expert, sub-block) slices selected by
+    ``flip_mask`` are 2:4-pair-masked BEFORE the NVFP4 pack -- the pruned lanes
+    store fp4 code 0 (value 0.0). This is what makes the 2:4 mask self-describing:
+    the serving scheme recompresses exactly those slices to the sparse layout and
+    leaves the rest dense (docs/MOE-2OF4-RESEARCH.md §8, §9 conservative pinning).
+
+    Args:
+        packed: `[E, M, N]` float expert stack (N == contraction K). For a fused
+            gate_up_proj, M = n_sub * intermediate; for down_proj, n_sub = 1.
+        flip_mask: bool / {0,1} tensor `[E, n_sub]`. True -> 2:4-mask that
+            (expert, sub-block). None -> mask nothing (pure dense NVFP4; a safe
+            no-op that still emits a servable dense checkpoint).
+        n_sub: number of independently-flippable sub-blocks stacked along M
+            (2 for gate_up = gate|up, 1 for down).
+        group_size: NVFP4 SF group (16, byte-identical to dense NVFP4).
+
+    Returns:
+        (weight_packed, weight_scale, weight_global_scale) -- the same triple as
+        the dense NVFP4 packed export, 2:4-masked where ``flip_mask`` says.
+    """
+    E, M, N = packed.shape
+    w = packed.float().clone()
+    if flip_mask is not None:
+        fm = torch.as_tensor(flip_mask)
+        if tuple(fm.shape) != (E, n_sub):
+            raise ValueError(
+                f"flip_mask shape {tuple(fm.shape)} != expected {(E, n_sub)}"
+            )
+        if M % n_sub != 0:
+            raise ValueError(f"M={M} not divisible by n_sub={n_sub}")
+        rows = M // n_sub
+        for e in range(E):
+            for s in range(n_sub):
+                if bool(fm[e, s]):
+                    r0, r1 = s * rows, (s + 1) * rows
+                    w[e, r0:r1, :] = _prune_2of4_pairs_last_dim(w[e, r0:r1, :])
+    return quantize_dequantize_nvfp4_packed(w, group_size=group_size)
+
+
+def _quantize_3d_packed(
+    packed: torch.Tensor, fmt: str,
+    moe_2of4_flip: "tuple[torch.Tensor, int] | None" = None,
+) -> dict[str, torch.Tensor]:
     """Compress a 3D packed-expert tensor `[E, M, N]` as a single
     batched op (per-expert independent scales).
 
@@ -5085,6 +5171,12 @@ def _quantize_3d_packed(packed: torch.Tensor, fmt: str) -> dict[str, torch.Tenso
     vLLM's `compressed_tensors_moe_w4a4_nvfp4` allocates internally
     (uint8 packed weights, fp8/uint8 per-group scales, per-expert
     global scales for NVFP4).
+
+    `moe_2of4_flip`: only consulted for `fmt == "NVFP4_2OF4"`. A
+    `(flip_mask [E, n_sub], n_sub)` tuple naming which (expert, sub-projection)
+    slices to 2:4-pair-mask before packing (from the per-expert pin set,
+    `prismaquant.pin_2of4`). None -> emit dense NVFP4 with no slices masked (a
+    safe servable checkpoint that this scheme serves as fully dense).
     """
     fmt = _canonical_export_format(fmt)
     if fmt == "BF16":
@@ -5127,6 +5219,24 @@ def _quantize_3d_packed(packed: torch.Tensor, fmt: str) -> dict[str, torch.Tenso
     if fmt in MXFP3_FORMATS:
         wp, ws = quantize_dequantize_mxfp3_packed(packed, fmt, group_size=32)
         return {"weight_packed": wp, "weight_scale": ws}
+    if fmt == "NVFP4_2OF4":  # [nvfp4-2of4-moe-export]
+        # NVFP4 2:4-sparse experts in the DENSE-PACKED layout (NOT the CUTLASS
+        # pre-swizzled a_comp/e/sfa blob the 2D _quantize_2d path emits): the
+        # per-(expert, sub-projection) slices in moe_2of4_flip are 2:4-pair-masked
+        # before the NVFP4 pack, and the serving scheme (KVarN-g5
+        # compressed_tensors_moe_w4a4_2of4_nvfp4) recompresses those slices to the
+        # sparse layout at load, per expert (docs/MOE-2OF4-RESEARCH.md §8). This
+        # dense-packed choice is what makes the checkpoint per-expert loadable
+        # (the compressed blob cannot be), mirroring the TP2 dense_packed spec.
+        flip_mask, n_sub = (moe_2of4_flip if moe_2of4_flip is not None
+                            else (None, 1))
+        wp, ws, wg = quantize_dequantize_nvfp4_2of4_packed(
+            packed, flip_mask=flip_mask, n_sub=n_sub, group_size=16)
+        return {
+            "weight_packed": wp,
+            "weight_scale": ws,
+            "weight_global_scale": wg,
+        }
     raise ValueError(f"unsupported format for packed-MoE: {fmt}")
 
 
@@ -7158,6 +7268,32 @@ NVFP4_2OF4_SCHEME = {
         "zp_dtype": "torch.float8_e4m3fn",
     },
 }
+# [nvfp4-2of4-moe] MoE-expert 2:4-sparse scheme. Weights look byte-identical to
+# dense NVFP4 (so compressed-tensors parses them and vLLM's native MoE loaders
+# stack the per-expert dense-packed tensors), and the distinct `format` string is
+# the discriminator the MoE dispatch (get_moe_method, [nvfp4-2of4-patch]) uses to
+# route to CompressedTensorsW4A4Sparse2of4Nvfp4MoEMethod, which recompresses the
+# 2:4-masked slices per expert at load. `sparse_projections` records which
+# projection families the pin set was allowed to flip (documentation + a serving
+# guard); the actual per-expert flip set is self-describing in the packed codes.
+NVFP4_2OF4_MOE_SCHEME = {
+    "format": "nvfp4-2of4-sparse-moe",
+    "sparse_projections": "down",
+    "weights": {
+        "num_bits": 4, "type": "float", "strategy": "tensor_group",
+        "group_size": 16, "symmetric": True, "dynamic": False,
+        "scale_dtype": "torch.float8_e4m3fn",
+        "zp_dtype": "torch.float8_e4m3fn",
+        "observer": "memoryless_minmax",
+    },
+    "input_activations": {
+        "num_bits": 4, "type": "float", "strategy": "tensor_group",
+        "group_size": 16, "symmetric": True,
+        "dynamic": "local", "observer": "static_minmax",
+        "scale_dtype": "torch.float8_e4m3fn",
+        "zp_dtype": "torch.float8_e4m3fn",
+    },
+}
 MXFP8_SCHEME = {
     "format": "mxfp8-quantized",
     "weights": {
@@ -7441,6 +7577,7 @@ FORMAT_SCHEME = {
     "MXFP6_E2M3_P6UINT4": MXFP6_E2M3_P6UINT4_SCHEME,
     "MXFP3_E2M0": MXFP3_E2M0_SCHEME,
     "NVFP4_2OF4": NVFP4_2OF4_SCHEME,  # [nvfp4-2of4-export]
+    "NVFP4_2OF4_MOE": NVFP4_2OF4_MOE_SCHEME,  # [nvfp4-2of4-moe-export]
     "MXFP8": MXFP8_SCHEME,
     "MXFP8_E4M3": MXFP8_SCHEME,
     "MXFP8_E5M2": MXFP8_SCHEME,

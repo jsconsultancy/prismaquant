@@ -84,6 +84,12 @@ from prismaquant.layer_config import canonicalize_format, strip_weight
 # (format_registry.py NVFP4 / NVFP4_2of4 effective_bits; keep in sync.)
 DENSE_NVFP4_BPP: float = 4.5
 NVFP4_2OF4_BPP: float = 3.5
+# MoE per-expert 2:4 uses the MEASURED per-flipped-layer footprint from the live
+# Phase-3 gate (PHASE3-RESULTS.md: 2.75 bpp for a flipped slice, -38.89% vs the
+# 4.5 dense-NVFP4 bpp), not the design-era 3.5 estimate. Kept as a SEPARATE
+# constant so the dense-Linear path's byte math (and its tests) are unchanged;
+# the per-expert MoE flip report predicts savings at this measured rate.
+NVFP4_2OF4_MOE_BPP: float = 2.75
 
 # Sparse-MMA kernel constraints (docs/gb10-lowbit-sparse-optimization.md §1.6
 # item 2: nvfp4_2of4_ext.cu needs K % 32; N is the m16n8k128 tile output dim).
@@ -101,6 +107,18 @@ DEFAULT_ALLOWED_FAMILIES: tuple[str, ...] = ("down_proj", "o_proj", "out_proj")
 DENY_SUBSTRINGS: tuple[str, ...] = (
     "qkv_proj", "gate_up_proj", ".experts.", "embed", "lm_head",
 )
+
+# [nvfp4-2of4-moe] Per-EXPERT projection families eligible for 2:4. "down_proj"
+# is the row-parallel analogue that was robust in the dense-Linear case, so it is
+# the conservative default; gate/up are a separate opt-in (docs/MOE-2OF4-RESEARCH
+# .md §9). The MoE router/gate Linear (`...mlp.gate`) never matches (it has no
+# `.experts.N.` segment) and so is never a candidate -- an invariant, since
+# 2:4-ing the router would corrupt routing itself.
+DEFAULT_MOE_PROJECTIONS: tuple[str, ...] = ("down_proj",)
+ALL_MOE_PROJECTIONS: tuple[str, ...] = ("down_proj", "gate_proj", "up_proj")
+# Substrings that are NEVER a per-expert 2:4 candidate even inside an experts
+# block (the router, shared-expert gate, embeddings/head).
+MOE_DENY_SUBSTRINGS: tuple[str, ...] = ("embed", "lm_head")
 
 # Dense 4-bit NVFP4 formats eligible to be flipped to 2:4.
 DENSE_4BIT_FORMATS: frozenset[str] = frozenset({"NVFP4", "NVFP4A16"})
@@ -201,6 +219,53 @@ def is_profile_legal(
     return any(tail == fam or qname.endswith("." + fam) for fam in allowed_families)
 
 
+def is_moe_projection_legal(
+    name: str, allowed_families: Sequence[str] = DEFAULT_MOE_PROJECTIONS
+) -> bool:
+    """Per-EXPERT 2:4 legality: a `...experts.<int>.<proj>_proj` tensor whose
+    projection is in ``allowed_families``.
+
+    Unlike ``is_profile_legal`` (which DENIES ``.experts.``), this REQUIRES an
+    ``.experts.<int>.`` segment, so the MoE router/gate Linear, shared-expert
+    gate, embeddings, and head are never candidates. This is the deliberate
+    inverse gate the MoE-2:4 milestone lifts (docs/MOE-2OF4-RESEARCH.md §9).
+    """
+    qname = strip_weight(str(name))
+    if any(tok in qname for tok in MOE_DENY_SUBSTRINGS):
+        return False
+    if ".experts." not in qname:
+        return False
+    # Require an integer expert index right after `.experts.`.
+    after = qname.split(".experts.", 1)[1]
+    idx = after.split(".", 1)[0]
+    if not idx.isdigit():
+        return False
+    tail = qname.rsplit(".", 1)[-1]
+    return any(tail == fam or qname.endswith("." + fam) for fam in allowed_families)
+
+
+def parse_moe_projection(name: str) -> tuple[int | None, int | None, str | None]:
+    """Extract ``(layer_idx, expert_idx, projection)`` from an expert tensor name.
+
+    Returns ``(None, None, None)`` when the name is not a per-expert projection.
+    ``projection`` is one of ``gate_proj`` / ``up_proj`` / ``down_proj``.
+    """
+    qname = strip_weight(str(name))
+    if ".experts." not in qname:
+        return (None, None, None)
+    layer_idx = None
+    if ".layers." in qname:
+        seg = qname.split(".layers.", 1)[1].split(".", 1)[0]
+        if seg.isdigit():
+            layer_idx = int(seg)
+    after = qname.split(".experts.", 1)[1]
+    parts = after.split(".")
+    expert_idx = int(parts[0]) if parts and parts[0].isdigit() else None
+    tail = qname.rsplit(".", 1)[-1]
+    projection = tail if tail in ALL_MOE_PROJECTIONS else None
+    return (layer_idx, expert_idx, projection)
+
+
 def geometry_ok(in_features: int, out_features: int) -> tuple[bool, str]:
     """Sparse-MMA geometry preflight: K % 32 == 0 and N % 128 == 0."""
     k = int(in_features)
@@ -289,9 +354,12 @@ def parse_pin_spec(spec: str, default_pct: float = DEFAULT_AUTO_PCT) -> PinSpec:
     return PinSpec("explicit", names=names, raw=raw)
 
 
-def _base_record(layer: LayerInfo, allowed_families: Sequence[str]) -> dict:
+def _base_record(
+    layer: LayerInfo, allowed_families: Sequence[str],
+    legality_fn=is_profile_legal, nvfp4_2of4_bpp: float = NVFP4_2OF4_BPP,
+) -> dict:
     """Compute the shared, selection-independent per-layer report fields."""
-    profile_legal = is_profile_legal(layer.name, allowed_families)
+    profile_legal = legality_fn(layer.name, allowed_families)
     dense4 = is_dense_4bit(layer.dense_format)
     ref_protected = is_reference_protected(layer.reference_format)
     geo_ok, geo_detail = geometry_ok(layer.in_features, layer.out_features)
@@ -332,7 +400,8 @@ def _base_record(layer: LayerInfo, allowed_families: Sequence[str]) -> dict:
         "dense_format": layer.dense_format,
         "reference_format": layer.reference_format,
         "dense_nvfp4_bytes": dense_nvfp4_bytes(layer.n_params),
-        "bytes_saved": bytes_saved_2of4(layer.n_params),
+        "bytes_saved": float(layer.n_params) * (
+            DENSE_NVFP4_BPP - nvfp4_2of4_bpp) / 8.0,
         "profile_legal": profile_legal,
         "dense_4bit": dense4,
         "reference_protected": ref_protected,
@@ -348,6 +417,8 @@ def select_pin_set(
     layers: Sequence[LayerInfo],
     spec: PinSpec,
     allowed_families: Sequence[str] = DEFAULT_ALLOWED_FAMILIES,
+    legality_fn=is_profile_legal,
+    nvfp4_2of4_bpp: float = NVFP4_2OF4_BPP,
 ) -> PinResult:
     """Consensus pin-set selection. Deterministic; pure; no I/O.
 
@@ -357,10 +428,17 @@ def select_pin_set(
     never overshoots the requested fraction). ``explicit`` mode pins exactly
     the named layers that pass every hard eligibility gate; the
     never-pin-reference-protected invariant holds in BOTH modes.
+
+    ``legality_fn`` (default ``is_profile_legal``) selects the eligibility gate;
+    the MoE per-expert path passes ``is_moe_projection_legal``. ``nvfp4_2of4_bpp``
+    (default 3.5 for dense Linears; 2.75 for the measured MoE flip) sets the
+    predicted per-flip byte saving.
     """
     records: dict[str, dict] = {}
     for layer in layers:
-        records[layer.name] = _base_record(layer, allowed_families)
+        records[layer.name] = _base_record(
+            layer, allowed_families, legality_fn=legality_fn,
+            nvfp4_2of4_bpp=nvfp4_2of4_bpp)
 
     eligible = [r for r in records.values() if r["eligible"]]
     # Deterministic ranking: ascending sensitivity, name as tie-breaker.
@@ -449,7 +527,7 @@ def select_pin_set(
         "reference_protected_skipped": ref_skipped,
         "geometry_failed": geometry_failed,
         "dense_nvfp4_bpp": DENSE_NVFP4_BPP,
-        "nvfp4_2of4_bpp": NVFP4_2OF4_BPP,
+        "nvfp4_2of4_bpp": nvfp4_2of4_bpp,
     }
 
     layers_report = sorted(records.values(), key=lambda r: r["name"])
@@ -536,8 +614,8 @@ def human_summary(result: PinResult) -> str:
             f"({100*s['pinned_fraction_of_eligible_bytes']:.1f}% of eligible)"
         )
     lines.append(
-        f"weight bytes saved (dense-NVFP4 {DENSE_NVFP4_BPP} -> 2:4 "
-        f"{NVFP4_2OF4_BPP} bpp): {s['total_bytes_saved']/1e6:.2f} MB"
+        f"weight bytes saved (dense-NVFP4 {s['dense_nvfp4_bpp']} -> 2:4 "
+        f"{s['nvfp4_2of4_bpp']} bpp): {s['total_bytes_saved']/1e6:.2f} MB"
     )
     if result.pinned:
         lines.append("")
@@ -737,6 +815,115 @@ def build_inventory(
         )
     inventory.sort(key=lambda li: li.name)
     return inventory
+
+
+# --------------------------------------------------------------------------
+# [nvfp4-2of4-moe] Per-EXPERT pin-set selection + export flip-mask emission.
+# --------------------------------------------------------------------------
+def parse_moe_pin_spec(
+    spec: str | None = None, default_pct: float = DEFAULT_AUTO_PCT
+) -> PinSpec:
+    """Parse the MoE pin spec, defaulting to the ``PIN_2OF4_MOE`` env var.
+
+    Same grammar as ``parse_pin_spec`` (``auto`` / ``auto:<pct>`` / explicit
+    comma-separated per-expert names), matching the run-pipeline.sh knob
+    ``PIN_2OF4_MOE=auto:<pct>|<list>``.
+    """
+    if spec is None:
+        spec = os.environ.get("PIN_2OF4_MOE", "auto:15")
+    return parse_pin_spec(spec, default_pct=default_pct)
+
+
+def select_moe_pin_set(
+    projections: Sequence[LayerInfo],
+    spec: PinSpec,
+    allowed_projections: Sequence[str] = DEFAULT_MOE_PROJECTIONS,
+) -> PinResult:
+    """Consensus per-EXPERT 2:4 pin-set selection.
+
+    Each ``LayerInfo`` describes ONE expert projection
+    (``...experts.<e>.<proj>_proj``). Ranking, conservative byte budgeting, the
+    geometry preflight (down: K=I%32/N=H%128; gate/up: K=H%32/N=I%128 -- both
+    covered by ``geometry_ok(in_features, out_features)``), and the
+    never-pin-reference-protected invariant are the SAME engine the dense-Linear
+    path uses (``select_pin_set``), with the MoE legality gate and the measured
+    2.75-bpp flip saving swapped in. This is the conservative, ranked, PARTIAL
+    pin knob the Phase-3 quality lesson requires -- it NEVER flips all experts:
+    ``auto:<pct>`` caps the flipped footprint to a small byte fraction.
+    """
+    return select_pin_set(
+        projections, spec,
+        allowed_families=allowed_projections,
+        legality_fn=is_moe_projection_legal,
+        nvfp4_2of4_bpp=NVFP4_2OF4_MOE_BPP,
+    )
+
+
+# Map a per-expert projection name to (export packed-param, n_sub, sub-column).
+_MOE_PROJ_TO_PACKED: dict[str, tuple[str, int, int]] = {
+    "gate_proj": ("gate_up_proj", 2, 0),
+    "up_proj": ("gate_up_proj", 2, 1),
+    "down_proj": ("down_proj", 1, 0),
+}
+
+
+def build_moe_flip_masks(
+    pinned_names: Sequence[str],
+    num_experts_by_layer: Mapping[int, int],
+) -> dict[tuple[int, str], list[list[bool]]]:
+    """Turn the pinned per-expert projections into export flip masks.
+
+    Returns ``{(layer_idx, packed_param): mask}`` where ``mask`` is an
+    ``[E][n_sub]`` list of bools (``n_sub`` = 2 for ``gate_up_proj`` cols
+    gate|up, 1 for ``down_proj``). This is exactly the ``flip_mask`` the export
+    branch ``_quantize_3d_packed(..., moe_2of4_flip=(mask, n_sub))`` consumes to
+    2:4-mask only the pin-selected (expert, sub-projection) slices. Torch-free
+    (plain nested lists; the exporter wraps with ``torch.as_tensor``).
+    """
+    masks: dict[tuple[int, str], list[list[bool]]] = {}
+    for name in pinned_names:
+        layer_idx, expert_idx, proj = parse_moe_projection(name)
+        if proj is None or layer_idx is None or expert_idx is None:
+            continue
+        if proj not in _MOE_PROJ_TO_PACKED:
+            continue
+        packed, n_sub, col = _MOE_PROJ_TO_PACKED[proj]
+        E = num_experts_by_layer.get(layer_idx)
+        if not E or expert_idx >= E:
+            continue
+        key = (layer_idx, packed)
+        if key not in masks:
+            masks[key] = [[False] * n_sub for _ in range(E)]
+        masks[key][expert_idx][col] = True
+    return masks
+
+
+def build_moe_flip_report(
+    result: PinResult,
+    num_experts_by_layer: Mapping[int, int] | None = None,
+) -> dict:
+    """Flip report for the MoE per-expert pin set: the base per-projection detail
+    plus a per-(layer, packed-param) rollup and the export flip masks."""
+    report = build_flip_report(result)
+    report["schema"] = "prismaquant.pin_2of4.moe_flip_report.v1"
+    # Per-layer / per-projection rollup of the pinned set.
+    rollup: dict[str, dict] = {}
+    for name in result.pinned:
+        layer_idx, expert_idx, proj = parse_moe_projection(name)
+        key = f"layer{layer_idx}.{proj}"
+        r = rollup.setdefault(
+            key, {"layer": layer_idx, "projection": proj, "experts": []})
+        r["experts"].append(expert_idx)
+    for r in rollup.values():
+        r["experts"] = sorted(x for x in r["experts"] if x is not None)
+        r["n_experts_flipped"] = len(r["experts"])
+    report["moe_rollup"] = rollup
+    if num_experts_by_layer is not None:
+        masks = build_moe_flip_masks(result.pinned, num_experts_by_layer)
+        report["flip_masks"] = {
+            f"layer{li}.{pp}": m for (li, pp), m in masks.items()
+        }
+    return report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
