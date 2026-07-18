@@ -1123,7 +1123,19 @@ def _production_cache_expected_keys(
     missing: list[tuple[str, str]] = []
     for qname, fmt in assignment.items():
         cache_fmt = str(fmt).upper()
-        if _canonical_export_format(cache_fmt) == "BF16":
+        canon = _canonical_export_format(cache_fmt)
+        if canon == "BF16":
+            continue
+        if canon == "NVFP4_2OF4":
+            # Pinned NVFP4 2:4-sparse Linears (prismaquant.pin_2of4) are
+            # RTN-rendered from source weights at export time via
+            # quantize_dequantize_nvfp4_2of4; there is deliberately no
+            # _pack_production_cached_2d branch for them, so they are never
+            # stored in the ProductionWeightCache. Requiring a cache entry
+            # here would abort an otherwise-valid pinned-2of4 export (the
+            # dense twin's cache only carries the NVFP4/FP8 renders). Their
+            # served bytes come from the sparse RTN codec, not the cache, so
+            # source-render-by-omission IS the contract for this format.
             continue
         key = _production_cache_lookup_key(qname, cache_fmt)
         if key is None:
