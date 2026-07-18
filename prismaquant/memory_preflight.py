@@ -17,10 +17,37 @@ actionable error before any weight is read.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
-from prismaquant.autoscale import _available_ram_bytes, _model_weight_bytes_on_disk
+from prismaquant.autoscale import _available_ram_bytes
 
 GiB = 1024 ** 3
+
+
+def _model_weight_bytes_on_disk(model_path: str) -> int:
+    """Sum of all ``*.safetensors`` blob sizes on disk. Works on both HF
+    snapshots (``*.safetensors`` symlinks resolve to blob sizes via
+    ``stat``) and staged copies. Falls back to 0 if the dir doesn't
+    exist yet.
+
+    This is the raw on-disk weight total the full-load preflight sizes
+    against (overhead calibrated 2026-06-12 against a ~75 GiB BF16
+    source). It previously lived in ``autoscale`` as a private helper,
+    but the upstream merge 366d9d1 renamed autoscale's sizing helpers to
+    the dtype-aware ``_model_resident_weight_bytes`` and dropped this
+    one, breaking the top-level import here. Owning it locally keeps the
+    preflight decoupled from autoscale's private API churn.
+    """
+    p = Path(model_path)
+    if not p.exists():
+        return 0
+    total = 0
+    for f in p.glob("*.safetensors"):
+        try:
+            total += f.stat().st_size
+        except OSError:
+            pass
+    return total
 
 # Beyond raw weights, a full materialized load needs transient double
 # buffering while safetensors pages are copied into allocated tensors,
