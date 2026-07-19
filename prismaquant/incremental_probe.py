@@ -1272,9 +1272,43 @@ def _compute_global_precompute(
         _capture_act(0, hidden.detach())
     else:
         device_acts: list[torch.Tensor] = [hidden.detach()]
+    # [router-freq] Optional per-(layer,expert) router-selection capture, folded
+    # into the TRUE Phase-1 sequential forward (cold-expert 2:4 experiment). The
+    # streaming probe otherwise never populates router counts; additive + env-
+    # gated (PRISMAQUANT_CAPTURE_ROUTER_FREQ=<out.json>). Hooks each layer's
+    # router (class-name match), bincounts the returned selected-expert ids.
+    _rf_path = os.environ.get("PRISMAQUANT_CAPTURE_ROUTER_FREQ")
+    _rf_acc: dict[int, torch.Tensor] = {}
+    _rf_handles: list = []
+
+    def _rf_make_hook(_L):
+        def _rf_hook(_m, _inp, _out):
+            _idx = None
+            _items = _out if isinstance(_out, (tuple, list)) else [_out]
+            for _t in _items:
+                if torch.is_tensor(_t) and not _t.is_floating_point() and _t.dim() >= 1:
+                    _idx = _t
+                    break
+            if _idx is None:
+                _lg = _items[0] if _items else None
+                if not torch.is_tensor(_lg):
+                    return
+                _E0 = int(_lg.shape[-1])
+                _idx = _lg.reshape(-1, _E0).topk(min(8, _E0), dim=-1).indices
+            _E = int(getattr(_m, "num_experts", 0)) or int(_idx.max().item()) + 1
+            _c = torch.bincount(_idx.reshape(-1).to(torch.long).cpu(), minlength=_E)
+            _prev = _rf_acc.get(_L)
+            _rf_acc[_L] = _c if (_prev is None or _prev.numel() != _c.numel()) else _prev + _c
+        return _rf_hook
+
     for L in range(num_layers):
         load_t0 = time.time()
         src = ctx.install(L)
+        if _rf_path is not None:
+            for _sm in layers[L].modules():
+                if "router" in type(_sm).__name__.lower():
+                    _rf_handles.append(_sm.register_forward_hook(_rf_make_hook(L)))
+                    break
         ctx.schedule_prefetch(L + prefetch_depth)
         load_s = time.time() - load_t0
         if minimax_fast_moe:
@@ -1321,6 +1355,35 @@ def _compute_global_precompute(
     print(f"[incremental/global] phase-1 forward: {time.time()-t_phase:.1f}s  "
           f"(host transfer {time.time()-t_h2h:.1f}s)  "
           f"{ctx.layer_cache.summary()}", flush=True)
+
+    # [router-freq] remove hooks + dump the cold-expert ranking JSON (schema
+    # consumed by build_flip_json.py). Self-contained; independent of the
+    # pickle router_counts schema (left empty below as before).
+    for _h in _rf_handles:
+        _h.remove()
+    if _rf_path is not None and _rf_acc:
+        import json as _json
+        _rf_layers = {}
+        _rf_E = 0
+        for _L in sorted(_rf_acc):
+            _cts = _rf_acc[_L].tolist()
+            _rf_E = max(_rf_E, len(_cts))
+            _rf_layers[str(_L)] = {
+                "counts": _cts,
+                "coldest_experts": sorted(range(len(_cts)), key=lambda _e: _cts[_e]),
+            }
+        _rf_obj = {
+            "schema": "cold_expert_ranking.v2-probe-phase1",
+            "source": "incremental_probe phase-1 sequential forward",
+            "E": _rf_E, "n_layers": len(_rf_layers), "layers": _rf_layers,
+        }
+        try:
+            with open(_rf_path, "w") as _f:
+                _json.dump(_rf_obj, _f)
+            print(f"[router-freq] wrote {_rf_path} "
+                  f"({len(_rf_layers)} layers, E={_rf_E})", flush=True)
+        except Exception as _e:  # never fail the probe on a capture-side error
+            print(f"[router-freq] dump failed: {_e}", flush=True)
 
     phase1_router_counts = {}
     phase1_router_totals = {}
