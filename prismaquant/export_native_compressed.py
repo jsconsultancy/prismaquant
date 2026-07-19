@@ -2571,27 +2571,49 @@ def _rtn_dequant_nvfp4(
 
 def quantize_dequantize_nvfp4_packed(
     packed: torch.Tensor, group_size: int = 16,
+    power_of_two_global: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Per-expert NVFP4 packing for a 3D `[E, M, N]` packed tensor.
     Each expert gets its own `global_real` (so the weight_global_scale
     output has shape `[E]`); the on-disk values are divisors (1/scale)
     matching the compressed-tensors convention.
+
+    `power_of_two_global`: when True, each expert's per-tensor `global_real`
+    is snapped UP to the nearest power of two (so the emitted
+    `weight_global_scale = 1/global_real` is also a power of two). This is
+    REQUIRED for the dense_packed NVFP4 2:4 path (``quantize_dequantize_
+    nvfp4_2of4_packed``), whose serving scheme re-quantizes each expert slice
+    AT LOAD; a non-power-of-2 global re-rounds every per-group ue4m3 block
+    scale off the grid by up to ~4% (root cause in TP2-VALIDATION-RESULTS.md /
+    MOE-VALIDATION-RESULTS.md). Default False keeps the plain dense NVFP4 MoE
+    path (served by the stock fused kernel, no load-time re-quant) byte-stable.
     """
     E, M, N = packed.shape
     if N % group_size != 0:
         raise ValueError(f"NVFP4 group_size={group_size} ∤ {N}")
     g = N // group_size
     grouped = packed.float().reshape(E, M, g, group_size)
+
+    def _global_from(scales: torch.Tensor) -> torch.Tensor:
+        # Smallest per-tensor global keeping every fp8 block scale <=
+        # FP8_E4M3_MAX (no overflow). Snapping this UP to a power of two shifts
+        # only the fp8 exponent, so the fp8-stored block scale is lossless and
+        # the dense_packed serving scheme's load-time re-quant reproduces the
+        # ext SFA exactly (TP2 case [A] -> relerr 0). Non-pow2 globals silently
+        # diverge the served weight ~4%.
+        nat = (scales.reshape(E, -1).amax(dim=-1) / FP8_E4M3_MAX).clamp_min(1e-12)
+        if power_of_two_global:
+            nat = torch.pow(2.0, torch.ceil(torch.log2(nat)))
+        return nat
+
     s_g_real = _select_nvfp4_group_scales(grouped)                          # [E, M, g]
-    global_real = (s_g_real.reshape(E, -1).amax(dim=-1) / FP8_E4M3_MAX).clamp_min(1e-12)  # [E]
+    global_real = _global_from(s_g_real)                                    # [E]
     for _ in range(3):
         snapped = _select_nvfp4_group_scales(
             grouped,
             global_real=global_real.view(E, 1, 1),
         )
-        next_global = (
-            snapped.reshape(E, -1).amax(dim=-1) / FP8_E4M3_MAX
-        ).clamp_min(1e-12)
+        next_global = _global_from(snapped)
         s_g_real = snapped
         if torch.allclose(next_global, global_real, rtol=0.0, atol=1e-12):
             break
@@ -5139,7 +5161,8 @@ def quantize_dequantize_nvfp4_2of4_packed(
 
     Returns:
         (weight_packed, weight_scale, weight_global_scale) -- the same triple as
-        the dense NVFP4 packed export, 2:4-masked where ``flip_mask`` says.
+        the dense NVFP4 packed export, 2:4-masked where ``flip_mask`` says. The
+        per-expert ``weight_global_scale`` is a POWER OF TWO (see below).
     """
     E, M, N = packed.shape
     w = packed.float().clone()
@@ -5157,7 +5180,12 @@ def quantize_dequantize_nvfp4_2of4_packed(
                 if bool(fm[e, s]):
                     r0, r1 = s * rows, (s + 1) * rows
                     w[e, r0:r1, :] = _prune_2of4_pairs_last_dim(w[e, r0:r1, :])
-    return quantize_dequantize_nvfp4_packed(w, group_size=group_size)
+    # power_of_two_global=True: the dense_packed 2:4 serving scheme re-quantizes
+    # each expert slice at load, so the per-tensor global MUST be a power of two
+    # or every ue4m3 block scale re-rounds ~4% off the grid (TP2/MoE root cause,
+    # TP2-VALIDATION-RESULTS.md). Dense NVFP4 (fmt="NVFP4") does NOT set this.
+    return quantize_dequantize_nvfp4_packed(
+        w, group_size=group_size, power_of_two_global=True)
 
 
 def _quantize_3d_packed(

@@ -16,9 +16,36 @@ from prismaquant.export_native_compressed import (
     _prune_2of4_pairs_last_dim,
     _quantize_3d_packed,
     quantize_dequantize_nvfp4_2of4_packed,
+    quantize_dequantize_nvfp4_packed,
 )
 
 PAIR_CHUNK = 8
+
+# Signed NVFP4 e2m1 grid indexed by the 4-bit code (sign bit = 3), byte-identical
+# to the serving scheme's dequant LUT.
+_FP4_E2M1_SIGNED = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _is_power_of_two(x):
+    """True iff every entry of `x` is a (positive) power of two, in fp64."""
+    t = torch.as_tensor(x, dtype=torch.float64).abs().clamp_min(1e-300)
+    log = torch.log2(t)
+    return bool(torch.allclose(log, torch.round(log), atol=1e-6))
+
+
+def _dequant_dense_packed(wp, ws, wg, group_size=16):
+    """Dequantize the dense-packed NVFP4 triple to fp32, mirroring the serving
+    scheme's dequant_dense_packed_nvfp4 (global stored as a DIVISOR = 1/global_real)."""
+    E, M, half = wp.shape
+    N = half * 2
+    codes = _decode_packed(wp, N).long()                        # [E,M,N] signed codes
+    lut = torch.tensor(_FP4_E2M1_SIGNED, dtype=torch.float32)
+    vals = lut[codes]                                           # [E,M,N]
+    scale = ws.float().reshape(E, M, N // group_size, 1)
+    vals = (vals.reshape(E, M, N // group_size, group_size) * scale).reshape(E, M, N)
+    global_real = (1.0 / wg.float()).reshape(E, 1, 1)
+    return vals * global_real
 
 
 def _decode_packed(weight_packed, k):
@@ -175,3 +202,67 @@ def test_moe_scheme_config_and_registration():
     assert FORMAT_SCHEME["NVFP4_2OF4_MOE"] is NVFP4_2OF4_MOE_SCHEME
     # the dense-Linear 2:4 scheme string is distinct (routes to the Linear path).
     assert FORMAT_SCHEME["NVFP4_2OF4"]["format"] == "nvfp4-2of4-sparse"
+
+
+# --------------------------------------------------------------------------
+# power-of-2 weight_global_scale (consolidation Fix 2). The dense_packed 2:4
+# serving scheme re-quantizes each expert slice AT LOAD; a non-power-of-2 global
+# re-rounds every per-group ue4m3 block scale ~4% off the grid (root cause in
+# TP2-VALIDATION-RESULTS.md / MOE-VALIDATION-RESULTS.md). The 2:4 packed export
+# must therefore emit a power-of-2 global; the plain dense NVFP4 path must not
+# change (it is served by the stock fused kernel with no load-time re-quant).
+# --------------------------------------------------------------------------
+def test_packed_2of4_global_scale_is_power_of_two():
+    torch.manual_seed(12)
+    E, M, N = 4, 64, 64
+    packed = torch.randn(E, M, N) * 2.0
+    flip = torch.tensor([[True], [False], [True], [False]])
+    _, _, wg = quantize_dequantize_nvfp4_2of4_packed(
+        packed, flip_mask=flip, n_sub=1, group_size=16)
+    assert wg.shape == (E,)
+    assert _is_power_of_two(wg), f"2:4 weight_global_scale not pow2: {wg.tolist()}"
+
+
+def test_packed_2of4_pow2_global_roundtrip_exact():
+    # On-grid synthetic layer: every element is an exact NVFP4 value (signed grid
+    # * a power-of-2 per-group scale) with a code-6 amax per group, so a faithful
+    # codec plus a power-of-2 global reproduce it BIT-EXACTLY through the
+    # dense-packed export -> dequant round trip. A non-pow2 global would re-round
+    # each block scale off the ue4m3 grid and break this.
+    torch.manual_seed(11)
+    E, M, N, gs = 2, 8, 32, 16
+    G = N // gs
+    grid_abs = torch.tensor([0., 0.5, 1., 1.5, 2., 3., 4., 6.])
+    expo = torch.randint(-3, 3, (E, M, G))                  # per-group pow2 scale
+    s = (2.0 ** expo.float()).unsqueeze(-1)                 # [E,M,G,1]
+    code_abs = torch.randint(1, 8, (E, M, G, gs))           # values 0.5..6, nonzero
+    code_abs[..., 0] = 7                                    # force a 6.0 amax/group
+    sign = torch.randint(0, 2, (E, M, G, gs)) * 2 - 1
+    w = (grid_abs[code_abs] * sign.float() * s).reshape(E, M, N)
+
+    wp, ws, wg = quantize_dequantize_nvfp4_2of4_packed(
+        w, flip_mask=None, group_size=gs)
+    assert _is_power_of_two(wg), f"weight_global_scale not pow2: {wg.tolist()}"
+    deq = _dequant_dense_packed(wp, ws, wg, group_size=gs)
+    max_diff = (deq - w).abs().max().item()
+    assert torch.allclose(deq, w, atol=1e-6, rtol=0.0), \
+        f"pow2 dense-packed round-trip not exact: max abs diff {max_diff:.3e}"
+
+
+def test_dense_nvfp4_packed_global_not_forced_pow2():
+    # Scoping guard: the plain dense NVFP4 packed path (power_of_two_global
+    # defaults False, fmt="NVFP4") must be UNCHANGED by Fix 2. On a layer whose
+    # natural per-tensor global is provably non-pow2 (amax 18 -> scale 3 ->
+    # 3/448), the default path keeps the natural global while the opt-in path
+    # snaps it up to a power of two.
+    E, M, N, gs = 1, 4, 16, 16
+    w = torch.full((E, M, N), 1.5)
+    w[..., 0] = 18.0                                        # amax 18 -> s_g_real 3.0
+    _, _, wg_dense = quantize_dequantize_nvfp4_packed(
+        w.clone(), group_size=gs, power_of_two_global=False)
+    _, _, wg_pow2 = quantize_dequantize_nvfp4_packed(
+        w.clone(), group_size=gs, power_of_two_global=True)
+    assert not _is_power_of_two(wg_dense), \
+        f"dense NVFP4 global unexpectedly pow2: {wg_dense.tolist()}"
+    assert _is_power_of_two(wg_pow2), \
+        f"2:4 opt-in global not pow2: {wg_pow2.tolist()}"
