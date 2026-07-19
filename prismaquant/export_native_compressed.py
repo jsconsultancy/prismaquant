@@ -965,6 +965,80 @@ _INPUT_GLOBAL_SCALES: dict[str, float] | None = None
 _CACHED_ACTIVATIONS: object | None = None
 _ACTIVATION_CACHE_FINGERPRINT: dict[str, object] | None = None
 
+# [nvfp4-2of4-moe] Cold-expert 2:4 flip OVERLAY. This is deliberately kept
+# SEPARATE from the allocator assignment so a Baseline (all-dense NVFP4) export
+# and a ColdExpert-2:4 export can share ONE probe+cost+render pass and differ
+# ONLY in this overlay (the "sibling export" clean-control discipline). The
+# render + per-expert read stay on the proven NVFP4 path; the overlay just
+# 2:4-pair-masks the pin-selected (expert, sub-projection) slices of the
+# rendered dequant before the dense-packed pack (pow2 global), and the config
+# builder routes the flipped layers' experts to `nvfp4-2of4-sparse-moe`.
+#
+# Spec shape (normalized): {
+#   "masks": {recipe_key: {"n_sub": int, "mask": [[bool]*n_sub]*E}},
+#   "config_recipe_keys": [recipe_key, ...]  # ALL packed-expert params of every
+#                                            # flipped layer (both gate_up_proj
+#                                            # AND down_proj) for scheme coherence
+# }
+_MOE_2OF4_FLIP_SPEC: dict | None = None
+_MOE_2OF4_FLIP_LOADED: bool = False
+
+
+def _normalize_moe_2of4_flip_spec(data: dict) -> dict:
+    """Validate/canonicalize a flip spec loaded from JSON or set in-process."""
+    masks_in = (data or {}).get("masks", {}) or {}
+    masks: dict[str, dict] = {}
+    for rk, entry in masks_in.items():
+        n_sub = int(entry.get("n_sub", 1))
+        mask = [[bool(v) for v in row] for row in entry["mask"]]
+        for row in mask:
+            if len(row) != n_sub:
+                raise ValueError(
+                    f"[moe-2of4] mask row for {rk!r} has width {len(row)} "
+                    f"!= n_sub {n_sub}")
+        masks[rk] = {"n_sub": n_sub, "mask": mask}
+    cfg_keys = list((data or {}).get("config_recipe_keys", []) or [])
+    # A masked param must always be routed in the config too.
+    for rk in masks:
+        if rk not in cfg_keys:
+            cfg_keys.append(rk)
+    return {"masks": masks, "config_recipe_keys": sorted(set(cfg_keys))}
+
+
+def set_moe_2of4_flip_spec(spec: dict | None) -> None:
+    """Set the cold-expert 2:4 flip overlay in-process (used by tests and by an
+    orchestrator that builds the spec directly rather than via env JSON)."""
+    global _MOE_2OF4_FLIP_SPEC, _MOE_2OF4_FLIP_LOADED
+    _MOE_2OF4_FLIP_SPEC = (
+        _normalize_moe_2of4_flip_spec(spec) if spec is not None else None)
+    _MOE_2OF4_FLIP_LOADED = True
+
+
+def _get_moe_2of4_flip_spec() -> dict:
+    """Lazily load the flip overlay from `PRISMAQUANT_MOE_2OF4_FLIP_JSON`
+    (cached). Empty dict when unset. Both the export loop and the config
+    builder consult this so the overlay never needs threading through the
+    ~900-line streaming signature."""
+    global _MOE_2OF4_FLIP_SPEC, _MOE_2OF4_FLIP_LOADED
+    if _MOE_2OF4_FLIP_LOADED:
+        return _MOE_2OF4_FLIP_SPEC or {"masks": {}, "config_recipe_keys": []}
+    _MOE_2OF4_FLIP_LOADED = True
+    path = os.environ.get("PRISMAQUANT_MOE_2OF4_FLIP_JSON")
+    if not path:
+        _MOE_2OF4_FLIP_SPEC = None
+        return {"masks": {}, "config_recipe_keys": []}
+    with open(path) as f:
+        _MOE_2OF4_FLIP_SPEC = _normalize_moe_2of4_flip_spec(json.load(f))
+    n_flip = sum(
+        sum(1 for row in e["mask"] for v in row if v)
+        for e in _MOE_2OF4_FLIP_SPEC["masks"].values())
+    print(f"[moe-2of4] loaded flip overlay from {path}: "
+          f"{len(_MOE_2OF4_FLIP_SPEC['masks'])} masked packed-param(s), "
+          f"{n_flip} (expert,sub) slices flipped, "
+          f"{len(_MOE_2OF4_FLIP_SPEC['config_recipe_keys'])} config recipe "
+          f"key(s) routed to nvfp4-2of4-sparse-moe", flush=True)
+    return _MOE_2OF4_FLIP_SPEC
+
 
 class _LazyActivationCache:
     """ActivationIndex-backed mapping with a dict-like `.get()`.
@@ -5268,6 +5342,70 @@ def _quantize_3d_packed(
     raise ValueError(f"unsupported format for packed-MoE: {fmt}")
 
 
+def _flip_mask_for_recipe(recipe_key: str) -> "tuple[list[list[bool]], int] | None":
+    """Return `(mask[E][n_sub], n_sub)` for a packed-expert recipe key if the
+    cold-expert 2:4 overlay flips any of its slices, else None."""
+    spec = _get_moe_2of4_flip_spec()
+    entry = spec.get("masks", {}).get(recipe_key)
+    if entry is None:
+        return None
+    return entry["mask"], int(entry["n_sub"])
+
+
+def _emit_packed_expert_flip_2of4(
+    out: dict,
+    disk_qname: str,
+    pn: str,
+    rendered_3d: torch.Tensor,
+    flip_mask: list,
+    n_sub: int,
+    expert_input_scale: "torch.Tensor | float | None",
+    profile,
+) -> int:
+    """Emit the per-expert-2D on-disk keys for a packed-expert param whose
+    pin-selected (expert, sub-projection) slices are 2:4-pair-masked.
+
+    `rendered_3d` is the FULL `[E, M, N]` float expert stack (the production
+    render's dequant, or the source weight when no cache is active). The
+    (expert, sub-block) slices named by `flip_mask` are 2:4-pair-masked BEFORE
+    the dense-packed NVFP4 pack (power-of-two global; see
+    `quantize_dequantize_nvfp4_2of4_packed`). The result is byte-identical in
+    SHAPE/scale convention to the dense NVFP4 per-expert export, so vLLM's
+    native FusedMoE loaders stack it exactly like dense NVFP4; the served
+    `nvfp4-2of4-sparse-moe` scheme structurally detects (`detect_2of4_pairs`)
+    which slices are masked and recompresses only those per expert at load.
+
+    Returns the number of experts emitted.
+    """
+    E, M, N = rendered_3d.shape
+    fm = torch.as_tensor(flip_mask, dtype=torch.bool)
+    wp, ws, wg = quantize_dequantize_nvfp4_2of4_packed(
+        rendered_3d, flip_mask=fm, n_sub=n_sub, group_size=16)
+    # Split the packed weight + per-group scale along the row (M) dim into the
+    # on-disk projection names (down_proj -> [down_proj]; gate_up_proj ->
+    # [gate_proj, up_proj]). Slicing rows leaves the packed last-dim untouched.
+    proj_wp = _split_packed_expert_tensor(wp, pn, profile)
+    proj_ws = _split_packed_expert_tensor(ws, pn, profile)
+    if expert_input_scale is not None:
+        input_scale_t = torch.as_tensor(
+            expert_input_scale, dtype=torch.float32).reshape(-1)
+    else:
+        input_scale_t = None
+    for (proj_name, wp_sub), (_, ws_sub) in zip(proj_wp, proj_ws):
+        for e in range(E):
+            base = f"{disk_qname}.{e}.{proj_name}"
+            out[f"{base}.weight_packed"] = wp_sub[e].cpu().contiguous()
+            out[f"{base}.weight_scale"] = ws_sub[e].cpu().contiguous()
+            out[f"{base}.weight_global_scale"] = wg[e].reshape(1).cpu()
+            if input_scale_t is not None:
+                # One calibrated activation clip per packed param (shared across
+                # experts), stored per expert exactly like the dense path.
+                idx = e if input_scale_t.numel() == E else 0
+                out[f"{base}.input_global_scale"] = (
+                    input_scale_t[idx].reshape(1).cpu())
+    return E
+
+
 def _finalize_compute_only(compute_dict: dict, *,
                            weight_override: torch.Tensor | None = None
                            ) -> dict[str, torch.Tensor]:
@@ -6868,6 +7006,30 @@ def materialize_tensors_streaming(
                         f"recomputed, or delete the expert shard to force a "
                         f"full re-render.")
 
+                # [nvfp4-2of4-moe] Cold-expert 2:4 overlay. When the flip spec
+                # names this packed param, 2:4-pair-mask the pin-selected
+                # (expert, sub-projection) slices of the SAME NVFP4-rendered
+                # dequant (pow2 global) and emit the standard per-expert-2D keys
+                # — the served scheme detects the mask structurally. Applied
+                # only on the dense-NVFP4 render so a Baseline and a
+                # ColdExpert-2:4 export differ ONLY here.
+                _flip = (_flip_mask_for_recipe(recipe_key)
+                         if (not is_bf16 and should_split and fmt == "NVFP4")
+                         else None)
+                if _flip is not None:
+                    _flip_mask, _n_sub = _flip
+                    rendered_3d = (cached_3d if cached_3d is not None
+                                   else packed_param)
+                    _emit_packed_expert_flip_2of4(
+                        out, disk_qname, pn, rendered_3d,
+                        _flip_mask, _n_sub, expert_input_scale, profile)
+                    covered.add(full)
+                    hist[("packed_moe_per_expert", f"{fmt}_2OF4_FLIP")] += 1
+                    del packed_param, packed_param_src, proj_split
+                    if cached_3d is not None:
+                        del cached_3d, cached_split
+                    continue
+
                 # M2: re-derive under the render's RECORDED NVFP4 scale
                 # rule (the dense _pack_production_cached_2d wrap, lifted
                 # to packed experts) — a joint_mse-rendered expert
@@ -7180,6 +7342,22 @@ def _materialize_tensors_inmemory(
                     f"(would ship the 1.0 placeholder). Re-run "
                     f"build_production_cache to recompute the scale, or delete "
                     f"the expert shard to force a full re-render.")
+
+            # [nvfp4-2of4-moe] Cold-expert 2:4 overlay (mirrors the streaming
+            # path). See _emit_packed_expert_flip_2of4.
+            _flip = (_flip_mask_for_recipe(recipe_key)
+                     if (not is_bf16 and should_split and fmt == "NVFP4")
+                     else None)
+            if _flip is not None:
+                _flip_mask, _n_sub = _flip
+                rendered_3d = (cached_3d if cached_3d is not None
+                               else packed_param)
+                _emit_packed_expert_flip_2of4(
+                    out, disk_qname, pn, rendered_3d,
+                    _flip_mask, _n_sub, expert_input_scale, profile)
+                covered.add(full_name)
+                hist[("packed_moe_per_expert", f"{fmt}_2OF4_FLIP")] += 1
+                continue
 
             # M2: re-derive under the render's RECORDED NVFP4 scale rule
             # (same wrap as the streaming packed-expert path).
@@ -7704,6 +7882,21 @@ def build_quantization_config(
     from .model_profiles import DefaultProfile
     profile = profile or DefaultProfile()
 
+    # [nvfp4-2of4-moe] Route the cold-expert 2:4 flipped layers' experts to the
+    # sparse-MoE scheme. This is a CONFIG-ONLY overlay: the allocator assignment
+    # (and hence the render + Baseline export) is unchanged; a copy is mutated
+    # so the two sibling exports share one assignment and differ only here.
+    # BOTH packed params of a flipped layer (gate_up_proj AND down_proj) must
+    # carry the 2:4 format or the FusedMoE scheme-coherence check rejects the
+    # layer — the spec's `config_recipe_keys` lists both.
+    _flip_cfg_keys = _get_moe_2of4_flip_spec().get("config_recipe_keys", [])
+    if _flip_cfg_keys:
+        assignment = dict(assignment)
+        for _k in _flip_cfg_keys:
+            _cur = assignment.get(_k)
+            if _cur is None or _canonical_export_format(_cur) == "NVFP4":
+                assignment[_k] = "NVFP4_2OF4_MOE"
+
     by_fmt: dict[str, list[str]] = {}
     ignore: list[str] = []
     for n in bf16_passthrough:
@@ -8193,9 +8386,13 @@ def main():
     global _INPUT_GLOBAL_SCALES, _CACHED_ACTIVATIONS, _ACTIVATION_CACHE_FINGERPRINT
     global _PRODUCTION_WEIGHT_CACHE, _PRODUCTION_CACHE_FINGERPRINT
     global _PRODUCTION_CACHE_PREFETCH_WORKERS, _NVFP4_SCALE_RULE
+    global _MOE_2OF4_FLIP_SPEC, _MOE_2OF4_FLIP_LOADED
     _INPUT_GLOBAL_SCALES = None
     _CACHED_ACTIVATIONS = None
     _ACTIVATION_CACHE_FINGERPRINT = None
+    # Re-read the flip overlay from env on each CLI invocation.
+    _MOE_2OF4_FLIP_SPEC = None
+    _MOE_2OF4_FLIP_LOADED = False
     _PRODUCTION_WEIGHT_CACHE = None
     _PRODUCTION_CACHE_FINGERPRINT = None
     _NVFP4_SCALE_RULE = resolve_nvfp4_scale_rule()
