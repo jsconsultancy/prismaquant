@@ -60,6 +60,14 @@ class CompressedTensorsW3A16Mxfp3(CompressedTensorsScheme):
         # 10 codes (30 bits) span 4 bytes (one uint32 word).
         self.packed_factor = Fraction(CODES_PER_WORD, BYTES_PER_WORD)
         self.tier2 = os.environ.get("PRISMAQUANT_MXFP3_TIER2", "0") == "1"
+        # Tier-2 kernel choice: CUTE DSL decode-in-register warp-MMA GEMM
+        # (parity-proven vs dequant_mxfp3 + Triton; 4x packed-read bandwidth
+        # at decode, >=1.3x at prefill on GB10). bf16-only; falls back to the
+        # Triton kernel per-call for other activation dtypes.
+        self.cutedsl = (
+            self.tier2
+            and os.environ.get("PRISMAQUANT_MXFP3_CUTEDSL", "0") == "1"
+        )
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -139,6 +147,19 @@ class CompressedTensorsW3A16Mxfp3(CompressedTensorsScheme):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.tier2:
+            if self.cutedsl and x.dtype == torch.bfloat16:
+                from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp3_linear_cutedsl import (  # noqa: E501
+                    fused_mxfp3_linear_cutedsl,
+                )
+
+                return fused_mxfp3_linear_cutedsl(
+                    x,
+                    layer.weight_packed,
+                    layer.weight_scale,
+                    self.variant,
+                    k=layer.input_size_per_partition,
+                    bias=bias,
+                )
             from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp3_linear_triton import (  # noqa: E501
                 fused_mxfp3_linear,
             )

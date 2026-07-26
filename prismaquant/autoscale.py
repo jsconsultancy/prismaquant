@@ -162,14 +162,35 @@ def _model_resident_weight_bytes(model_path: str, dtype_bytes: int) -> int:
 
 
 def _available_ram_bytes() -> int:
-    """Free RAM right now. On UMA (Grace-Blackwell) this is the shared
-    LPDDR5X pool that both CPU and GPU draw from — same number matters
-    for CUDA and host work."""
+    """Bytes safely allocatable NOW, CGROUP-AWARE. On UMA (Grace-Blackwell)
+    this is the shared LPDDR5X pool that both CPU and GPU draw from.
+
+    Returns ``min(host MemAvailable, container's remaining cgroup budget)`` so a
+    ``--memory``-capped container is sized against the cap the OOM-killer
+    actually enforces, NOT host free RAM. Task #38 Gate B: the old host-only
+    ``psutil`` reading returned ``free=111 GiB`` under a 100 GiB ``--memory``
+    cap, so the layer-cache autoscale grabbed an 88 GiB cache; that plus a
+    resident load in the same process tripped the HOST global OOM-killer. Folding
+    in the cgroup budget makes such an over-grab impossible by construction.
+
+    Imports only ``memory_preflight._cgroup_available_ram_bytes`` (a self-
+    contained /sys/fs/cgroup reader) — NOT ``available_ram_bytes`` — to avoid the
+    ``memory_preflight._host_available_ram_bytes -> autoscale._available_ram_bytes``
+    back-edge becoming infinite recursion.
+    """
     try:
         import psutil
-        return int(psutil.virtual_memory().available)
+        host = int(psutil.virtual_memory().available)
     except Exception:
-        return 64 * 1024 ** 3  # conservative fallback
+        host = 64 * 1024 ** 3  # conservative fallback
+    try:
+        from prismaquant.memory_preflight import _cgroup_available_ram_bytes
+        cg = _cgroup_available_ram_bytes()
+        if cg is not None:
+            return min(host, int(cg))
+    except Exception:
+        pass
+    return host
 
 
 def estimate_per_layer_bytes(

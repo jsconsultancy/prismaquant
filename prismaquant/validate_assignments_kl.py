@@ -629,6 +629,234 @@ def _persist_lazy_expert_renders(
             setattr(production_cache, attr, value)
 
 
+def _resolve_kl_activation_cache_dir(args) -> Path | None:
+    """Return the probe/cost activation cache dir if it exists, else None.
+
+    This is the ``${WORK_DIR}/act`` the probe wrote per-Linear AND per-experts-
+    module input snapshots into (keyed by qname). Its presence switches the M4
+    packed-expert render to the memory-bounded streaming path."""
+    raw = getattr(args, "activation_cache_dir", None)
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if p.is_dir() else None
+
+
+def _resolve_streaming_teacher(args, model_path: str) -> bool:
+    """Decide whether the teacher reference is computed via the streaming
+    teacher (task #38).
+
+    ``on`` -> always; ``off`` -> never (35B-class default). ``auto`` -> stream
+    only when the resident full teacher load would fail its memory preflight
+    (the 295B/HY3 case: a 597 GB BF16 teacher cannot sit resident on a 121 GB
+    GB10). ``auto`` never forces streaming on a model that fits resident, so it
+    is safe to leave on by default in the pipeline.
+    """
+    choice = str(getattr(args, "streaming_teacher", "off") or "off").lower()
+    if choice == "on":
+        return True
+    if choice == "off":
+        return False
+    # auto: probe whether the resident full load fits.
+    try:
+        from prismaquant.memory_preflight import (
+            MemoryPreflightError,
+            check_full_load,
+        )
+        check_full_load(str(model_path), stage="validate_assignments_kl_teacher")
+        return False
+    except MemoryPreflightError:
+        print(
+            "[validate-kl] streaming-teacher=auto: resident BF16 teacher load "
+            "exceeds available RAM -> using the streaming teacher",
+            flush=True,
+        )
+        return True
+    except Exception:  # noqa: BLE001 — sizing failure -> conservative resident
+        return False
+
+
+def _streaming_teacher_offload_dir(args, work_root) -> object:
+    """Return the activation-offload dir when the teacher should memmap its
+    running hidden state between layers, else None.
+
+    ``on`` -> always; ``off`` -> never; ``auto`` -> PASS THE DIR and defer to the
+    module's size threshold (STREAMING_TEACHER_ACT_MEMMAP_MIN_GB).
+
+    Pre-audit 'auto' returned None, i.e. it passed NO dir -- so the module could
+    never memmap and 'auto' was identical to 'off'. The docstring claimed it
+    deferred to the threshold; nothing deferred to anything. And 'on' set the
+    preflight's ``activation_offloaded=True`` unconditionally, so the bound
+    dropped the [N,T,H] term even when the module then decided the activation
+    was under the threshold and kept it resident -- an under-estimate in exactly
+    the direction that green-lights an OOM (audit pass A, finding 10g).
+
+    Now: on/auto both pass the dir, and the preflight is handed
+    ``activation_offload_dir`` so it asks the module for the REAL decision via
+    ``activation_offload_engages``. The teacher forwards the WHOLE calib batch
+    [N,T,H] per layer, so at 295B calib shapes this is not inert.
+    """
+    choice = str(getattr(args, "streaming_teacher_act_offload", "auto") or "auto").lower()
+    if choice == "off":
+        return None
+    if choice in ("on", "auto"):
+        return str(Path(work_root) / "streaming_teacher_act")
+    return None
+
+
+def _kl_expert_render_mode(args) -> str:
+    """Which packed-expert render path KL will take, for the memory preflight.
+
+    ``streaming`` when a probe activation cache is available (render one module
+    at a time, bounded), else ``resident`` (the legacy full-model capture the
+    preflight refuses on many-module MoE)."""
+    return "streaming" if _resolve_kl_activation_cache_dir(args) is not None else "resident"
+
+
+def _kl_streaming_expert_render(
+    production_cache,
+    model,
+    profile,
+    *,
+    union_pairs: set,
+    activation_cache_dir: Path,
+    cache_dir,
+    max_rows_per_expert: int = 2048,
+    module_token_budget: int = 32768,
+    render_mode: str = "batched",
+    render_cache_budget_gb: float = 0.0,
+) -> tuple[dict, int, list]:
+    """Render the union of missing non-BF16 packed-expert tensors ONCE into the
+    shared ``cache_dir`` via the STREAMING path.
+
+    Sources each experts-module input snapshot X from the probe activation
+    cache (``module_acts_override``) instead of a resident full-model forward,
+    and renders ONE experts module at a time — freeing its X + GPTQ transient
+    before the next.  Peak add ≈ one module's reservoir + one packed param,
+    vs the resident path's whole-model forward + a reservoir for ALL modules
+    (which OS-killed the 35B at expert 1/80, post-mortem 2026-07-20).  Because
+    every candidate's experts share the SAME format on the 35B this renders
+    the set exactly once (resume-skip no-ops any already-cached shard); every
+    Pareto point then LOADs the identical shards, so KL ranks the exact bytes
+    export ships (principle #8).
+
+    ``union_pairs`` is a set of ``(recipe_key, fmt)`` across all candidates.
+    Returns ``(coverage, n_modules_rendered, missing_snapshot_qnames)``.
+    """
+    import torch as _torch
+
+    from prismaquant import format_registry as _fr
+    from prismaquant.measure_quant_cost import ActivationIndex
+    from prismaquant.production_weight_cache import (
+        fill_packed_expert_cache_entries,
+    )
+    from prismaquant.sensitivity_probe import (
+        _is_packed_experts_module,
+        _packed_experts_param_names,
+    )
+
+    # Group the union by target format so a tensor requested at >1 format
+    # across candidates (mixed-format frontier — the HY3 case) is rendered once
+    # per distinct format, never lost to a dict last-wins collision.
+    by_fmt: dict[str, dict[str, str]] = {}
+    for recipe_key, fmt in union_pairs:
+        by_fmt.setdefault(_fr.canonical_format_name(str(fmt)), {})[str(recipe_key)] = (
+            _fr.canonical_format_name(str(fmt))
+        )
+
+    all_experts = [
+        (qname, mod)
+        for qname, mod in model.named_modules()
+        if _is_packed_experts_module(mod, profile)
+    ]
+    act_index = ActivationIndex(
+        Path(activation_cache_dir), [q for q, _ in all_experts]
+    )
+
+    def _module_needs(mod, qname, render_assignment) -> bool:
+        for pn in _packed_experts_param_names(mod, profile):
+            full = f"{qname}.{pn}" if qname else pn
+            try:
+                rk = profile.live_to_recipe_name(full)
+            except Exception:
+                rk = full
+            fmt = render_assignment.get(rk)
+            if fmt is None and rk != full:
+                fmt = render_assignment.get(full)
+            if fmt is not None and _fr.canonical_format_name(str(fmt)) != "BF16":
+                return True
+        return False
+
+    # Task #38 gap #2 — bounded-DISK render cache. When a budget is set, wrap
+    # the render sweep in an LRU that evicts least-recently-rendered decoder
+    # layers' shards once the on-disk total exceeds the bound. This is SAFE
+    # under inplace-per-candidate materialization (run-pipeline loops one
+    # validate_assignments_kl process per Pareto point; each re-renders any
+    # shard a prior point evicted, since fill_packed_expert_cache_entries
+    # resume-renders missing shards). Under 'hooks' materialization all
+    # candidates share ONE render pass, so eviction of a still-needed shard
+    # would miss at load — the budget is inert there and a warning is emitted
+    # by the caller.
+    _lru = None
+    if render_cache_budget_gb and float(render_cache_budget_gb) > 0 and cache_dir:
+        from prismaquant.streaming_teacher_kl import RenderCacheDiskLRU
+        _lru = RenderCacheDiskLRU(
+            cache_dir, float(render_cache_budget_gb),
+            log_prefix="[validate-kl/render-cache-lru]")
+
+    def _shard_snapshot() -> set:
+        if not cache_dir:
+            return set()
+        return set(Path(cache_dir).glob("*_mlp_experts_*"))
+
+    coverage: dict = {}
+    n_rendered = 0
+    missing_snapshots: list = []
+    _mod_seq = 0
+    for fmt, render_assignment in by_fmt.items():
+        for qname, mod in all_experts:
+            if not _module_needs(mod, qname, render_assignment):
+                continue
+            if qname not in act_index:
+                missing_snapshots.append(qname)
+                continue
+            X = act_index.load(qname)
+            _before = _shard_snapshot() if _lru is not None else set()
+            try:
+                cov = fill_packed_expert_cache_entries(
+                    production_cache,
+                    model,
+                    None,  # calib_ids unused: module_acts_override supplies X
+                    render_assignment=render_assignment,
+                    levers=production_cache.levers,
+                    profile=profile,
+                    cache_dir=cache_dir,
+                    module_token_budget=module_token_budget,
+                    max_rows_per_expert=max_rows_per_expert,
+                    render_mode=render_mode,
+                    module_acts_override={qname: X},
+                    progress=True,
+                )
+            finally:
+                del X
+                if _torch.cuda.is_available():
+                    _torch.cuda.empty_cache()
+            if cov:
+                coverage.update(cov)
+                n_rendered += 1
+            if _lru is not None:
+                _new = _shard_snapshot() - _before
+                if _new:
+                    _lru.touch(_mod_seq, _new)
+                # Protect the just-rendered module; evict older LRU layers.
+                _lru.enforce(protect=[_mod_seq])
+                _mod_seq += 1
+    if _lru is not None:
+        print(f"[validate-kl/render-cache-lru] render sweep done: "
+              f"{_lru.summary()}", flush=True)
+    return coverage, n_rendered, missing_snapshots
+
+
 def _kl_repeat_summary(values: Sequence[float], *, ucb_z: float) -> dict[str, object]:
     vals = [float(value) for value in values]
     if not vals:
@@ -921,6 +1149,79 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=float,
         default=24.0,
     )
+    parser.add_argument(
+        "--activation-cache-dir",
+        default=None,
+        help=(
+            "Probe/cost activation cache directory (the pipeline's "
+            "${WORK_DIR}/act). When set, the M4 packed-MoE expert gap-fill "
+            "renders each experts module via the memory-bounded STREAMING path "
+            "— sourcing the module input snapshot X from this cache instead of "
+            "a resident full-model forward — so the 35B-class render no longer "
+            "OS-kills (post-mortem 2026-07-20). Required to render packed "
+            "experts on many-module MoE; without it the memory preflight "
+            "refuses the resident render."
+        ),
+    )
+    parser.add_argument(
+        "--expert-token-budget",
+        type=int,
+        default=32768,
+        help=(
+            "Per-module reservoir size (tokens) used to size the streaming "
+            "expert render's memory preflight. Lower it to shrink peak memory "
+            "if even the streaming render is refused on a very large MoE."
+        ),
+    )
+    parser.add_argument(
+        "--streaming-teacher",
+        choices=("auto", "on", "off"),
+        default="off",
+        help=(
+            "Compute the reference (teacher) last-token/full-sequence log-probs "
+            "via the memory-bounded STREAMING teacher (task #38) instead of a "
+            "resident BF16 forward. 'on' always streams; 'off' uses the resident "
+            "teacher (35B-class default); 'auto' streams only when the resident "
+            "full teacher load fails its memory preflight (295B/HY3: the 597 GB "
+            "BF16 teacher cannot sit resident on a 121 GB GB10). The teacher "
+            "reference is computed ONCE and cached (--streaming-teacher-cache), "
+            "then reused across every Pareto candidate."
+        ),
+    )
+    parser.add_argument(
+        "--streaming-teacher-cache",
+        default=None,
+        help=(
+            "Directory (or .safetensors path) to cache the streaming teacher "
+            "reference log-probs. Keyed by (model fingerprint, calib "
+            "fingerprint, kl-scope) so a resumed/repeated run reuses it. "
+            "Defaults to <work-dir>/streaming_teacher when unset."
+        ),
+    )
+    parser.add_argument(
+        "--streaming-teacher-act-offload",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help=(
+            "Offload the streaming teacher's cross-layer running hidden state "
+            "[N,T,H] to a disk memmap between layers (mirrors PROBE_ACT_MEMMAP). "
+            "'auto' offloads only when the activation exceeds "
+            "STREAMING_TEACHER_ACT_MEMMAP_MIN_GB; teacher runs one window at a "
+            "time so this is usually inert (small per-window activation)."
+        ),
+    )
+    parser.add_argument(
+        "--render-cache-budget-gb",
+        type=float,
+        default=0.0,
+        help=(
+            "DISK budget (GiB) for the rendered-student cache (task #38, gap "
+            "#2): LRU-evict rendered decoder-layer shards once the on-disk total "
+            "exceeds this bound (35B ~60-93 GB; 295B projects several hundred "
+            "GB). 0 disables the bound. Independent of --production-cache-lru-gb, "
+            "which bounds RAM (~12 GiB) on the unified pool."
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.disable_frozen_weight_cache:
@@ -1020,12 +1321,55 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_kl_validation_load,
         )
 
+        # The packed-expert render peak is part of THIS stage's footprint — the
+        # preflight must size it too (the original teacher-only estimate
+        # green-lit the 35B at ~83 GiB while the resident expert render's
+        # reservoirs pushed past the 100 GiB container cap, a silent OS kill;
+        # post-mortem 2026-07-20).  `resident` on a many-module MoE is refused
+        # outright, naming --activation-cache-dir (the streaming remediation).
+        _kl_expert_mode = _kl_expert_render_mode(args)
+        _kl_expert_budget = int(getattr(args, "expert_token_budget", 32768) or 32768)
+
+        # Resolve the streaming-teacher decision HERE, not 120 lines further
+        # down (audit pass A, finding 10f). It was previously resolved AFTER
+        # both this preflight and the resident `from_pretrained` below, so on a
+        # 295B run the operator hit a preflight error that blamed "prefetch +
+        # teacher load" -- for a teacher that was about to be STREAMED and was
+        # never the blocker. The blocker is the resident STUDENT, and the
+        # remediation is a different script entirely.
+        _use_streaming_teacher = _resolve_streaming_teacher(args, staged)
+
+        def _kl_preflight(prefetch: str) -> None:
+            try:
+                check_kl_validation_load(
+                    args.model, source_prefetch=prefetch,
+                    expert_render_mode=_kl_expert_mode,
+                    module_token_budget=_kl_expert_budget,
+                )
+            except MemoryPreflightError as exc:
+                if not _use_streaming_teacher:
+                    raise
+                raise MemoryPreflightError(
+                    "validate_assignments_kl: the TEACHER is being streamed "
+                    "(--streaming-teacher resolved on), so the residency this "
+                    "preflight refuses is the STUDENT's: this stage still calls "
+                    "AutoModelForCausalLM.from_pretrained on the full BF16 base "
+                    "and then renders candidate weights into it in place. That "
+                    "does not fit at 295B/HY3 scale (a 597.6 GB base on a "
+                    "121 GiB GB10) and no teacher option changes it.\n"
+                    "  -> For 295B use the RENDER-IN-THE-LOOP streaming student: "
+                    "24-vLLM/work/hy3-295b/60_streaming_kl_probe.py, which "
+                    "reuses this module's streaming teacher and streams the "
+                    "student through the same StreamingContext.\n"
+                    "  -> This path remains correct at 35B-class scale, where "
+                    "the base does fit resident.\n"
+                    f"  original preflight: {exc}"
+                ) from exc
+
         try:
-            check_kl_validation_load(
-                args.model, source_prefetch=args.source_prefetch,
-            )
+            _kl_preflight(args.source_prefetch)
         except MemoryPreflightError:
-            if args.source_prefetch != "auto":
+            if args.source_prefetch != "auto" or _use_streaming_teacher:
                 raise
             print(
                 "[validate-kl] memory preflight: prefetch + teacher load "
@@ -1033,7 +1377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
             args.source_prefetch = "off"
-            check_kl_validation_load(args.model, source_prefetch="off")
+            _kl_preflight("off")
         calib_provenance = _calibration_provenance(calib_repeats)
         source_prefetch_stats = prefetch_safetensors_checkpoint(
             staged,
@@ -1048,6 +1392,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             progress=True,
             log_prefix="[validate-kl/source]",
         )
+        # THE RESIDENT STUDENT (audit pass A, finding 10f). Streaming the
+        # teacher removed the teacher's residency; this load is the STUDENT's
+        # and is still full-model. When it fails on a streamed-teacher run, say
+        # what the actual route is instead of surfacing a bare HF OOM 40 frames
+        # deep -- that ambiguity is what made #38 sec.7 read as "solved".
+        def _resident_student_failure(exc):
+            return RuntimeError(
+                "validate_assignments_kl: could not materialize the RESIDENT "
+                "student model. The streaming teacher (#38) removed the "
+                "TEACHER's residency only -- this stage still loads the whole "
+                "BF16 base as the student and renders candidate weights into "
+                "it in place, which is impossible at 295B/HY3 scale.\n"
+                "  -> Use 24-vLLM/work/hy3-295b/60_streaming_kl_probe.py: it "
+                "streams BOTH sides (the validated streaming teacher plus a "
+                "per-layer render hook on the same StreamingContext) and is the "
+                "295B measured-KL route.\n"
+                "  -> On 35B-class models this resident path is correct; a "
+                "failure there is a real OOM to investigate.\n"
+                f"  underlying error: {type(exc).__name__}: {exc}"
+            )
+
         try:
             model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
         except ValueError as exc:
@@ -1057,9 +1422,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             ):
                 raise
             load_kwargs.pop("device_map", None)
-            model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
+            try:
+                model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
+            except (MemoryError, OSError, RuntimeError) as exc2:
+                if _use_streaming_teacher:
+                    raise _resident_student_failure(exc2) from exc2
+                raise
             if device.type == "cuda":
                 model.to(device)
+        except (MemoryError, OSError, RuntimeError) as exc:
+            if _use_streaming_teacher:
+                raise _resident_student_failure(exc) from exc
+            raise
         if not args.device_map and device.type != "cuda":
             model.to(device)
         model.eval()
@@ -1091,6 +1465,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 materialization_mode = "inplace"
             else:
                 materialization_mode = "hooks"
+        if (
+            float(getattr(args, "render_cache_budget_gb", 0.0) or 0.0) > 0
+            and materialization_mode == "hooks"
+            and len(assignments) > 1
+        ):
+            print(
+                "[validate-kl] WARNING: --render-cache-budget-gb is set but "
+                "materialization=hooks renders all candidates in ONE shared "
+                "pass; evicting a still-needed shard would miss at load, so the "
+                "disk-LRU eviction is INERT here. Use --assignment-"
+                "materialization inplace (one process per Pareto point, the "
+                "295B-fit path) for the render-cache bound to take effect.",
+                flush=True,
+            )
         if materialization_mode == "inplace":
             if production_cache is None:
                 raise RuntimeError(
@@ -1113,15 +1501,63 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.model,
             entrypoint="validate-kl",
         )
-        ref_log_prob_repeats = [
-            cache_reference_log_probs(
-                model,
-                calib_ids,
-                model_device,
+        # Teacher reference log-probs. The resident path forwards the fully
+        # loaded BF16 model; the STREAMING path (task #38) never materializes
+        # the whole model — it streams decoder layers from disk one at a time,
+        # bounded by ~one layer's weights + the calib activation — so a 597 GB
+        # HY3 teacher that cannot sit resident on a 121 GB GB10 is computable.
+        # Either way the reference is computed ONCE and reused across every
+        # Pareto candidate below (the teacher never re-runs per candidate).
+        # (already resolved before the memory preflight above -- finding 10f)
+        if _use_streaming_teacher:
+            from prismaquant.streaming_teacher_kl import (
+                check_streaming_teacher_load,
+                compute_streaming_teacher_ref_log_probs,
+            )
+            _st_cache = args.streaming_teacher_cache or str(
+                work_root / "streaming_teacher")
+            _st_offload = _streaming_teacher_offload_dir(args, work_root)
+            _n_win = int(calib_repeats[0].size(0)) if calib_repeats else 0
+            _seqlen = int(calib_repeats[0].size(1)) if calib_repeats else 0
+            # Hand the DIR to the preflight so it resolves the module's real
+            # offload decision instead of assuming one (finding 10g), and tell
+            # it the kl_scope so the host-side [N,T,V] fp32 reference aggregate
+            # is in the budget (finding 10a).
+            check_streaming_teacher_load(
+                args.model,
+                n_windows=_n_win,
+                seqlen=_seqlen,
+                dtype_bytes=(4 if dtype == torch.float32 else 2),
+                activation_offload_dir=_st_offload,
                 kl_scope=args.kl_scope,
             )
-            for calib_ids in calib_repeats
-        ]
+            print(
+                f"[validate-kl] streaming teacher: computing reference "
+                f"({_n_win}x{_seqlen}, scope={args.kl_scope}) via layer-streamed "
+                f"forward; cache={_st_cache}",
+                flush=True,
+            )
+            ref_log_prob_repeats = compute_streaming_teacher_ref_log_probs(
+                args.model,
+                calib_repeats,
+                device=model_device,
+                dtype=dtype,
+                kl_scope=args.kl_scope,
+                cache_path=_st_cache,
+                offload_folder=str(work_root / "streaming_teacher_offload"),
+                activation_offload_dir=_st_offload,
+                log_prefix="[validate-kl/streaming-teacher]",
+            )
+        else:
+            ref_log_prob_repeats = [
+                cache_reference_log_probs(
+                    model,
+                    calib_ids,
+                    model_device,
+                    kl_scope=args.kl_scope,
+                )
+                for calib_ids in calib_repeats
+            ]
 
         # M4: lazily render each frontier point's packed experts into the
         # shared cache BEFORE the strict gate. The format-menu build renders
@@ -1139,26 +1575,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fill_packed_expert_cache_entries,
                 is_uncached_packed_expert_qname,
             )
-            # Render the lazy experts on the BUILD/render split (DISJOINT from
-            # the selection calib KL is measured on), matching the eager NVFP4
-            # render — else the FP8 rung is fit in-sample to the split it is
-            # selected on. NOTE: like the eager NVFP4 render this omits the
-            # cross-domain do-no-harm gate the assignment-mode ship recipe uses;
-            # the frontier compares NVFP4 vs FP8 under the same no-gate recipe,
-            # but ship export must REUSE this cache (not re-render assignment-
-            # mode) or the selection rides on different bytes (principle #8).
-            _expert_render_ids = _load_expert_render_calib(tokenizer, args)
-            if _expert_render_ids is None:
-                _expert_render_ids = calib_repeats[0]
-                print(
-                    "[validate-kl/M4] WARNING: lazy expert render uses the "
-                    "SELECTION calib (no --calib-skip-first render split); the "
-                    "FP8 expert rung is IN-SAMPLE — a reject-FP8 outcome is "
-                    "conservative-only; do not promote an FP8-favorable "
-                    "frontier point off this measurement.",
-                    flush=True,
-                )
-            _lazy_filled_total = 0
+            # Build the UNION of missing non-BF16 packed-expert (recipe_key, fmt)
+            # renders across ALL candidates. The experts share ONE format across
+            # the 5 Pareto points on the 35B, so the render is genuinely shared:
+            # render each set ONCE into the shared cache_dir, then every
+            # candidate LOADs the same shards. This (a) bounds peak memory to the
+            # resident teacher (no reservoir explosion), (b) makes KL rank the
+            # exact GPTQ-rendered bytes export ships (principle #8), and (c) is
+            # ~Nx faster than the old per-candidate resident re-render.
+            _union_pairs: set = set()
             for _label, _assignment, _path in assignments:
                 _keys, _missing = production_cache.assignment_keys(
                     _assignment, include_packed_experts=True)
@@ -1166,39 +1591,134 @@ def main(argv: Sequence[str] | None = None) -> int:
                     str(n) for n, _f in _missing
                     if is_uncached_packed_expert_qname(str(n))
                 }
-                _expert_ra = {
-                    n: f for n, f in _assignment.items()
-                    if str(n) in _expert_miss
-                    and fr.canonical_format_name(str(f)) != "BF16"
-                }
-                if not _expert_ra:
-                    continue
+                for _n, _f in _assignment.items():
+                    if str(_n) in _expert_miss:
+                        _fc = fr.canonical_format_name(str(_f))
+                        if _fc != "BF16":
+                            _union_pairs.add((str(_n), _fc))
+            _lazy_filled_total = 0
+            if not _union_pairs:
+                # Reuse: the cost/recache phase already streamed every required
+                # packed-expert shard into the shared cache_dir — nothing to do.
+                pass
+            elif _resolve_kl_activation_cache_dir(args) is not None:
+                _act_dir = _resolve_kl_activation_cache_dir(args)
+                _fmts = sorted({_f for _, _f in _union_pairs})
+                # DISK preflight: the streaming render TRADES RAM FOR DISK — it
+                # writes each rendered expert as a large dequantized shard into
+                # the shared cache_dir (~60 GiB on the 35B). Refuse cleanly if
+                # the cache filesystem lacks room, rather than dying mid-write
+                # with a cryptic torch.save iostream error on a full disk
+                # (post-mortem 2026-07-21: render died at expert 75/80, 0 bytes
+                # free). Resume subtracts shards already on disk.
+                from prismaquant.memory_preflight import check_expert_render_disk
+                _dtype_bytes = 4 if str(getattr(args, "dtype", "bf16")).lower() in (
+                    "fp32", "float32", "f32") else 2
+                _disk_cache_dir = (
+                    getattr(production_cache, "cache_dir", None) or _act_dir)
+                check_expert_render_disk(
+                    _disk_cache_dir, model_path=args.model,
+                    dtype_bytes=_dtype_bytes,
+                )
                 print(
-                    f"[validate-kl/M4] '{_label}': lazy-rendering "
-                    f"{len(_expert_ra)} packed-expert tensor(s) at "
-                    f"{sorted(set(_expert_ra.values()))} (gap-fill)",
+                    f"[validate-kl/M4] streaming-rendering "
+                    f"{len(_union_pairs)} packed-expert tensor(s) at {_fmts} "
+                    f"ONCE into the shared cache from probe activations "
+                    f"{_act_dir} (memory-bounded; no resident capture)",
                     flush=True,
                 )
-                # Each call re-captures activations for this point's modules
-                # (not shared across points); fine since FP8-expert points are
-                # rare near the knee.
-                _cov = fill_packed_expert_cache_entries(
-                    production_cache, model, _expert_render_ids,
-                    render_assignment=_expert_ra,
-                    levers=production_cache.levers, profile=profile,
+                _cov, _nmod, _missing_snap = _kl_streaming_expert_render(
+                    production_cache, model, profile,
+                    union_pairs=_union_pairs,
+                    activation_cache_dir=_act_dir,
                     cache_dir=getattr(production_cache, "cache_dir", None),
+                    max_rows_per_expert=2048,
+                    module_token_budget=int(
+                        getattr(args, "expert_token_budget", 32768) or 32768),
                     render_mode="batched",
+                    render_cache_budget_gb=float(
+                        getattr(args, "render_cache_budget_gb", 0.0) or 0.0),
                 )
-                _lazy_filled_total += len(_cov)
-                if len(_cov) < len(_expert_ra):
+                if _missing_snap:
+                    raise RuntimeError(
+                        "[validate-kl/M4] streaming expert render: the probe "
+                        f"activation cache {_act_dir} lacks experts-module input "
+                        f"snapshots for {len(_missing_snap)} module(s) "
+                        f"(e.g. {sorted(set(_missing_snap))[:3]}). Re-run the "
+                        "probe/cost stage so every packed-experts module has a "
+                        "cached snapshot, or pass the correct "
+                        "--activation-cache-dir. Refusing to fall back to the "
+                        "resident full-model capture (it OS-kills large MoE)."
+                    )
+                _lazy_filled_total = len(_cov)
+                print(
+                    f"[validate-kl/M4] streaming render complete: "
+                    f"{len(_cov)} packed-expert tensor(s) across {_nmod} "
+                    f"module(s) rendered into the shared cache_dir",
+                    flush=True,
+                )
+            else:
+                # Legacy RESIDENT gap-fill: only reached when no activation cache
+                # was supplied. The memory preflight refuses this path on
+                # many-module MoE (it OS-kills), so we only get here on small
+                # models it cleared. Render each candidate's missing experts on
+                # the BUILD/render split (disjoint from the selection calib);
+                # resume-skip makes the 2nd+ candidate a no-op for shared formats.
+                _expert_render_ids = _load_expert_render_calib(tokenizer, args)
+                if _expert_render_ids is None:
+                    _expert_render_ids = calib_repeats[0]
                     print(
-                        f"[validate-kl/M4] WARNING: '{_label}': gap-fill "
-                        f"rendered only {len(_cov)}/{len(_expert_ra)} "
-                        "requested packed-expert tensors (unpacked-expert "
-                        "model or live/recipe name mismatch) — the strict "
-                        "gate below will fail on the remainder.",
+                        "[validate-kl/M4] WARNING: lazy expert render uses the "
+                        "SELECTION calib (no --calib-skip-first render split); "
+                        "the FP8 expert rung is IN-SAMPLE — a reject-FP8 outcome "
+                        "is conservative-only; do not promote an FP8-favorable "
+                        "frontier point off this measurement.",
                         flush=True,
                     )
+                print(
+                    "[validate-kl/M4] WARNING: no --activation-cache-dir; using "
+                    "the RESIDENT full-model expert capture. This OS-kills "
+                    "many-module MoE — pass --activation-cache-dir <run>/act to "
+                    "render via the memory-bounded streaming path.",
+                    flush=True,
+                )
+                for _label, _assignment, _path in assignments:
+                    _keys, _missing = production_cache.assignment_keys(
+                        _assignment, include_packed_experts=True)
+                    _expert_miss = {
+                        str(n) for n, _f in _missing
+                        if is_uncached_packed_expert_qname(str(n))
+                    }
+                    _expert_ra = {
+                        n: f for n, f in _assignment.items()
+                        if str(n) in _expert_miss
+                        and fr.canonical_format_name(str(f)) != "BF16"
+                    }
+                    if not _expert_ra:
+                        continue
+                    print(
+                        f"[validate-kl/M4] '{_label}': lazy-rendering "
+                        f"{len(_expert_ra)} packed-expert tensor(s) at "
+                        f"{sorted(set(_expert_ra.values()))} (gap-fill)",
+                        flush=True,
+                    )
+                    _cov = fill_packed_expert_cache_entries(
+                        production_cache, model, _expert_render_ids,
+                        render_assignment=_expert_ra,
+                        levers=production_cache.levers, profile=profile,
+                        cache_dir=getattr(production_cache, "cache_dir", None),
+                        render_mode="batched",
+                    )
+                    _lazy_filled_total += len(_cov)
+                    if len(_cov) < len(_expert_ra):
+                        print(
+                            f"[validate-kl/M4] WARNING: '{_label}': gap-fill "
+                            f"rendered only {len(_cov)}/{len(_expert_ra)} "
+                            "requested packed-expert tensors (unpacked-expert "
+                            "model or live/recipe name mismatch) — the strict "
+                            "gate below will fail on the remainder.",
+                            flush=True,
+                        )
             if _lazy_filled_total:
                 # Persist BEFORE measurement: shards without pickled keys are
                 # invisible to recache/export (they resolve via the pickled

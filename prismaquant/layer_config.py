@@ -8,6 +8,7 @@ silently disagree about the same recipe.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -27,6 +28,33 @@ _GGUF_FORMAT_NAMES = frozenset(
      "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"}
 )
 
+# Graded-codebook (Gridbook "prismaquant" quant_method) rungs. Restated here
+# rather than imported so this module stays torch-free; pinned to
+# format_registry.NVFP4_CB_RUNGS by
+# test_format_registry.test_layer_config_cb_rungs_stay_in_sync.
+# 8..24 inclusive — the same span the external tier-spec chain generates
+# (make_tier_spec.CB_RUNG_K, verify_spec.CB_RUNG_BPP, cb_encode_295b.CB_RUNG_K,
+# all `range(8, 25)`); a narrower set here rejects names that chain emits.
+_CB_RUNG_K = frozenset(range(8, 25))
+_CB_NAME_RE = re.compile(r"^(?:nvfp4_cb_k|cb|c)(\d+)$")
+
+
+def _cb_format_name(k) -> str:
+    """`k` -> the canonical CB rung format name, or raise if off the ladder."""
+    try:
+        k = int(k)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"CB scheme needs an integer rung 'cb_k', got {k!r}") from None
+    if k not in _CB_RUNG_K:
+        raise ValueError(
+            f"unsupported CB rung k={k}; registered rungs are "
+            f"{sorted(_CB_RUNG_K)}. The encode/pack/kernel chain is k-generic "
+            "(nvfp4_cb_type_size returns 4k+9 for any k) — adding a rung means "
+            "adding it HERE, in format_registry.NVFP4_CB_RUNGS, and in the "
+            "external tier-spec name tables, in lockstep.")
+    return f"NVFP4_CB_K{k}"
+
 
 def canonicalize_format(entry: dict | str | int) -> str:
     """Map a layer-config entry to an export/runtime format name.
@@ -43,6 +71,10 @@ def canonicalize_format(entry: dict | str | int) -> str:
             if gguf_type not in _GGUF_FORMAT_NAMES:
                 raise ValueError(f"unsupported gguf scheme: {entry!r}")
             return gguf_type
+        if dt in ("nvfp4_cb", "cb"):
+            # The rung IS the format; `bits` is the E2M1 element width and says
+            # nothing about the rate (k index bits per 8-weight subvector).
+            return _cb_format_name(entry.get("cb_k", entry.get("k")))
         if dt == "nv_fp" and bits == 4:
             if (entry.get("sparse_2of4") or entry.get("structured_2of4")
                     or entry.get("sparsity_keep") == 0.5):
@@ -84,6 +116,9 @@ def canonicalize_format(entry: dict | str | int) -> str:
         value = entry.lower()
         if value.upper() in _GGUF_FORMAT_NAMES:
             return value.upper()
+        cb_match = _CB_NAME_RE.match(value)
+        if cb_match:
+            return _cb_format_name(int(cb_match.group(1)))
         if value in ("nvfp4", "fp4", "4"):
             return "NVFP4"
         if value in ("nvfp4_2of4", "nvfp4_2:4", "nvfp42of4"):

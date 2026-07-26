@@ -804,7 +804,31 @@ class TestRoundTrip(unittest.TestCase):
         explicit_gaps = {
             "INT8_W8A16": "registered allocator research format; no native exporter metadata path",
             "INT4_W4A16_g128": "registered allocator research format; no native exporter metadata path",
+            # Same class, added when this literal was found stale: every one of
+            # these carries exportable_to_vllm=False, which is asserted below so
+            # the waiver cannot silently grow to cover an exportable format.
+            "INT2_W2A16_g32": "registered allocator research format; no native exporter metadata path",
+            "INT3_W3A16_g32": "registered allocator research format; no native exporter metadata path",
+            "BIN1_W1A16_g32": "registered allocator research format; no native exporter metadata path",
+            "MXFP2_E1M1": "registered allocator research format; no native exporter metadata path",
+            "MXFP6_E3M2_P6UINT4": "packed-uint4 MXFP6 variant; no native exporter metadata path",
+            "MXFP6_E2M3_P6UINT4": "packed-uint4 MXFP6 variant; no native exporter metadata path",
         }
+        cb_lane = {
+            # NVFP4_CB_K8..K24 — served via the external Gridbook `prismaquant`
+            # quant_method (the hy3 encode/pack chain), NOT compressed-tensors:
+            # this exporter has no CB writer and this fork no CB scheme, which
+            # is why every rung carries exportable_to_vllm=False (asserted
+            # below). Generated from the registry's own rung tuple so extending
+            # the ladder cannot silently re-break this assertion; the assertion
+            # keeps its value because an exportable format can never land here.
+            f"NVFP4_CB_K{k}" for k in fr.NVFP4_CB_RUNGS
+        }
+        for name in set(explicit_gaps) | cb_lane:
+            self.assertFalse(
+                fr.REGISTRY[name].exportable_to_vllm,
+                f"{name} is waived from served-metadata reconciliation but "
+                f"claims exportable_to_vllm=True — reconcile it instead")
         gguf_lane = {
             # Served via the GGUF container (export_gguf), not
             # compressed-tensors; rendered==served equivalence is pinned
@@ -813,8 +837,16 @@ class TestRoundTrip(unittest.TestCase):
             "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0",
             "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",
         }
+        # KNOWN RESIDUAL (2026-07-26, not waived on purpose): MXFP3_E2M0 and
+        # NVFP4_2of4 are registered with exportable_to_vllm=True, i.e. they
+        # ASSERT a served-metadata path exists, so they must be reconciled into
+        # `reconciled` with the consumer-decode evidence the other entries
+        # carry — not moved into explicit_gaps. This assertion is expected to
+        # fail on exactly those two until that evidence is written; that is the
+        # detector doing its job, not a stale literal.
         self.assertEqual(
-            set(fr.REGISTRY), reconciled | set(explicit_gaps) | gguf_lane
+            set(fr.REGISTRY),
+            reconciled | set(explicit_gaps) | gguf_lane | cb_lane
         )
 
     def test_registry_render_dequant_matches_served_metadata(self):

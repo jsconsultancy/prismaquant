@@ -364,10 +364,25 @@ def cache_reference_log_probs(
 
 
 def kl_divergence(student_logits, teacher_log_probs):
-    student_log_probs = F.log_softmax(student_logits.float(), dim=-1)  # fp32!
+    # Robustness guard: a catastrophically-degraded assignment (e.g. a bpp
+    # target so aggressive the quantized forward emits non-finite logits) must
+    # rank WORST, not poison the validated-surrogate frontier with nan/inf and
+    # crash select_validated_frontier ("no finite measured KL points"). Sanitize
+    # the logits (inf->±1e4, nan->0) so log_softmax stays finite; the resulting
+    # KL is a large finite number the selector correctly treats as worst. If it
+    # is still non-finite, fall back to a large sentinel.
+    student_log_probs = F.log_softmax(
+        torch.nan_to_num(
+            student_logits.float(), nan=0.0, posinf=1e4, neginf=-1e4,
+        ),
+        dim=-1,
+    )  # fp32!
     teacher_probs = teacher_log_probs.exp()
     kl = (teacher_probs * (teacher_log_probs - student_log_probs)).sum(dim=-1)
-    return kl.mean()
+    kl = kl.mean()
+    if not torch.isfinite(kl):
+        return torch.tensor(1.0e6, device=kl.device, dtype=kl.dtype)
+    return kl
 
 
 @torch.no_grad()

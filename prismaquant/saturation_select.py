@@ -12,7 +12,11 @@ bpp is therefore not a curvature to find; it is set by one of two real anchors:
     footprint (``prismaquant.footprint``) fits the budget. Deterministic — needs
     no KL measurement (bytes don't depend on quality), and robust to surrogate
     mis-ranking (you always want the most bits you can afford). This is the real
-    ship selector.
+    ship selector. ``budget_bytes`` is whatever the caller has left for
+    WEIGHTS: ``allocator --target-disk-gb`` passes the whole artifact budget,
+    ``allocator --vram-budget-gib`` passes the card minus the KV reserve minus
+    the framework/prefill reserves (``footprint.vram_weight_budget``), which is
+    what makes KV a variable of the allocation rather than a leftover.
 
   * UNCONSTRAINED ("where do bits stop paying") — ``find_saturation_bpp``: with
     no byte budget, pick the *saturation* point on the **measured** distortion:

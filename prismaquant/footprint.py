@@ -57,6 +57,7 @@ _ST_DTYPE_BYTES = {
 }
 
 GB = 1_000_000_000.0  # decimal GB, matching index.json total_size reporting
+GIB = float(1 << 30)  # binary GiB, matching how VRAM/HBM capacity is quoted
 
 
 def _read_safetensors_header(path: str) -> dict:
@@ -255,6 +256,111 @@ def assignment_artifact_gb(
         source_total_bytes=source_total_bytes,
         regime=regime,
     )["artifact_bytes"] / GB
+
+
+# --------------------------------------------------------------------------
+# Fit-the-CARD accounting: weights are only one of three resident terms
+# --------------------------------------------------------------------------
+# `weights_gib`, `disk_gib` and `resident_gib` are three different quantities
+# that get reported as one, and the gap is large enough to swallow a gate: on
+# the 295B artifact disk and resident differ by 4.112 GiB because the 2:4
+# slices ship DENSE on disk and only compress after load. Everything below
+# therefore keeps the terms SEPARATE and states its assumption in the returned
+# dict rather than folding them into a single number.
+#
+# For the compressed-tensors artifacts THIS module sizes, the on-disk layout IS
+# the loaded layout for every registered format (the exporter writes the packed
+# weight + its scale siblings; vLLM loads them verbatim), so resident == disk
+# here. That is an assumption about the exporter, not a law: it is emitted as
+# `resident_equals_disk` so a future format with a load-time expansion is a
+# visible change of regime rather than a silent 4 GiB error.
+_KV_DTYPE_BYTES = {"fp8": 1, "int8": 1, "fp16": 2, "bf16": 2, "auto": 2}
+
+
+def kv_bytes_per_token(config: Mapping, *, kv_dtype: str = "fp8") -> int:
+    """Bytes of KV cache one token occupies, from an HF ``config.json`` dict.
+
+    ``layers * 2 (K,V) * kv_heads * head_dim * dtype_bytes``. GQA/MQA is
+    carried by ``num_key_value_heads``; ``head_dim`` falls back to
+    ``hidden_size / num_attention_heads`` when the config omits it. Text-tower
+    fields are read from ``text_config`` when the config is multimodal.
+    """
+    cfg = dict(config.get("text_config") or config)
+    n_layers = int(cfg.get("num_hidden_layers", 0) or 0)
+    n_heads = int(cfg.get("num_attention_heads", 0) or 0)
+    kv_heads = int(cfg.get("num_key_value_heads", n_heads) or n_heads)
+    head_dim = int(cfg.get("head_dim", 0) or 0)
+    if head_dim <= 0 and n_heads > 0:
+        head_dim = int(cfg.get("hidden_size", 0) or 0) // n_heads
+    if n_layers <= 0 or kv_heads <= 0 or head_dim <= 0:
+        raise ValueError(
+            "config lacks the KV geometry (num_hidden_layers / "
+            f"num_key_value_heads / head_dim): got layers={n_layers} "
+            f"kv_heads={kv_heads} head_dim={head_dim}")
+    dtype_bytes = _KV_DTYPE_BYTES.get(str(kv_dtype).lower())
+    if dtype_bytes is None:
+        raise ValueError(
+            f"unknown kv_dtype {kv_dtype!r}; known: {sorted(_KV_DTYPE_BYTES)}")
+    return n_layers * 2 * kv_heads * head_dim * dtype_bytes
+
+
+def read_model_config(model_path: str) -> dict:
+    """Load ``config.json`` from a model directory (no transformers import)."""
+    with open(os.path.join(model_path, "config.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def vram_weight_budget(
+    vram_bytes: float,
+    *,
+    kv_bytes_per_token: int,
+    max_model_len: int,
+    concurrency: float = 1.0,
+    framework_bytes: float = 0.0,
+    activation_bytes: float = 0.0,
+) -> dict:
+    """Split a card into KV + framework + activation reserves and the remainder.
+
+    The remainder is what the allocator may spend on weights, so a
+    ``--vram-budget`` run is exactly a ``--target-disk-gb`` run against this
+    number: KV becomes a first-class variable of the allocation instead of a
+    quantity read off afterwards.
+
+    ``concurrency`` x ``max_model_len`` is the token reserve. Note vLLM sizes
+    KV from the profile-run peak, so ``activation_bytes`` (the prefill
+    transient) must be reserved separately or the KV reserve is optimistic by
+    exactly that peak -- it is linear in ``max_num_batched_tokens``, which is
+    NOT 2048 by default on a large-memory card, so pass the value the serve
+    script actually pins.
+
+    Returns the terms separately (never summed into one number) plus
+    ``weights_bytes``, which is negative when the reserves alone overflow the
+    card.
+    """
+    kv_bytes = float(kv_bytes_per_token) * float(max_model_len) * float(concurrency)
+    reserved = kv_bytes + float(framework_bytes) + float(activation_bytes)
+    return {
+        "vram_bytes": float(vram_bytes),
+        "kv_bytes": kv_bytes,
+        "kv_bytes_per_token": int(kv_bytes_per_token),
+        "max_model_len": int(max_model_len),
+        "concurrency": float(concurrency),
+        "framework_bytes": float(framework_bytes),
+        "activation_bytes": float(activation_bytes),
+        "reserved_bytes": reserved,
+        "weights_bytes": float(vram_bytes) - reserved,
+        "resident_equals_disk": True,
+        "resident_equals_disk_basis": (
+            "compressed-tensors export: the on-disk packed weight + scale "
+            "siblings are what vLLM loads; no registered format expands at "
+            "load time"
+        ),
+    }
+
+
+def kv_tokens_for_headroom(headroom_bytes: float, kv_bytes_per_token: int) -> float:
+    """Tokens of KV the leftover card space buys (the readback of the split)."""
+    return float(headroom_bytes) / max(float(kv_bytes_per_token), 1.0)
 
 
 def floor_bytes_for_model(

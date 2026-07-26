@@ -1,0 +1,12 @@
+# [mxfp3-patch] Derived serve image: bake the CUTE DSL W3A16 kernel + the
+# cutedsl-dispatch scheme over the Triton-only mxfp3 image.
+# Build (Spark-02, ~seconds):
+#   mkdir -p ~/mxfp3-cd-image && cp mxfp3_linear_cutedsl.py \
+#     compressed_tensors_w3a16_mxfp3.py Dockerfile.mxfp3cd ~/mxfp3-cd-image/
+#   docker build -f Dockerfile.mxfp3cd -t vllm-kvarn:sm121-5d36c05-g5fi2-mxfp3cd \
+#     ~/mxfp3-cd-image
+# Serve env: PRISMAQUANT_MXFP3_TIER2=1 PRISMAQUANT_MXFP3_CUTEDSL=1
+# (cutedsl is bf16-activations-only; falls back to Triton per-call otherwise).
+FROM vllm-kvarn:sm121-5d36c05-g5fi2-mxfp3
+COPY mxfp3_linear_cutedsl.py /opt/KVarN/vllm/model_executor/layers/quantization/compressed_tensors/schemes/mxfp3_linear_cutedsl.py
+COPY compressed_tensors_w3a16_mxfp3.py /opt/KVarN/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w3a16_mxfp3.py

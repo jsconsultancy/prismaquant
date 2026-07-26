@@ -759,6 +759,109 @@ register_format(FormatSpec(
     activation_quantize_dequantize=_make_rtn("fp4_e2m1", 16),
 ))
 
+# NVFP4_CB_K* — the graded codebook (Gridbook "prismaquant" quant_method) rungs.
+# A rung spends k index bits per 8-weight subvector into a POOLED, grid-valued
+# E2M1 codebook, plus the two-tier v2 scale plane, so one 256-weight superblock
+# costs `nvfp4_cb_formats.nvfp4_cb_type_size(k, "fp4", "two_tier")` = 4k+9 bytes
+# and effective_bits = k/8 + 0.28125 exactly (k=12 -> 1.78125, k=13 -> 1.90625,
+# k=16 -> 2.28125, k=24 -> 3.28125). The single-tier (weight_bits, group_size,
+# scale_bits) fields below follow the GGUF precedent above: weight_bits carries
+# the whole bytes-per-8-weights the index plane costs and scale_bits carries
+# EVERYTHING else in the superblock, so memory_bytes_for_shape reproduces
+# 4k+9 B / 256 weights with no special case.
+#
+# This is the near-continuous bpp axis the DP knapsack was built for: 8..24
+# spans 1.28-3.28 bpp in 0.125-bpp steps, against NVFP4's single 4.5 rung. It
+# is registered here so the allocator can PRICE a CB assignment; it is not by
+# itself a build. Two things gate a production run on it:
+#   * exportable_to_vllm=False — this exporter has no CB writer and this fork
+#     has no compressed-tensors CB scheme; CB artifacts come out of the
+#     external hy3 encode/pack chain. Registry-level serving truth means these
+#     rungs are masked from every vllm_* profile menu and admitted only under
+#     `research`. Flipping this flag requires an export path, not an edit.
+#   * COST ROWS. §5.7 of the audit: the solve is sub-second, its inputs are
+#     days — rendering each candidate stack at each rung at the QUALITY tier
+#     runs 80-716 s/layer, driven by sub-table size (C24 2^12/sub = 716 s,
+#     C16 2^8 = 96 s, C13 ~= 80 s). `quantize_dequantize` below is the FAST
+#     (RTN-nearest, no Hessian, no OBS) tier precisely so a cost sweep is
+#     affordable; the fast-tier error is an upper bound on the quality-tier
+#     error at the same rung, and `allocator --cb-rung-cost-model` extrapolates
+#     unmeasured rungs from measured anchors rather than rendering them.
+# EVERY integer k in 8..24, not a hand-picked subset. The external tier-spec
+# chain is a strict superset in the BREAKING direction: `make_tier_spec.py`
+# emits `f"NVFP4_CB_K{CB_RUNG_K[rung]}"` for any rung in
+# `{f"C{k}": k for k in range(24, 7, -1)}`, and `verify_spec.CB_RUNG_BPP`
+# prices every k in 8..24 — so a recipe citing C9/C14/C15/C17-C19/C21-C23
+# produces a name this registry would KeyError on and `canonicalize_format`
+# would hard-reject, at the far end of an encode. type_size is 4k+9 and
+# effective_bits is k/8 + 0.28125 for every integer k (verified against
+# `nvfp4_cb_formats.nvfp4_cb_type_size` for all 17), so there is no rung in
+# the range the byte model cannot price exactly.
+NVFP4_CB_RUNGS = tuple(range(8, 25))
+
+
+def _nvfp4_cb_qdq(k: int):
+    """Fast-tier (RTN-nearest) CB round-trip: the cheap cost-row renderer.
+
+    Doubly conservative by construction — no OBS error propagation AND the
+    DEFAULT LATTICE codebook rather than a pooled learned one (a FormatSpec
+    qdq is `w -> w`, so there is nowhere to hand it the learn corpus). Both
+    effects raise the error, so a rung's fast-tier cost row is an upper bound
+    on what the production encode achieves at that rung, never an optimistic
+    one. Use it to get the SHAPE of the rung axis cheaply; anchor the LEVEL
+    with a measured quality-tier row (see the allocator's rung cost model).
+    """
+    def _qdq(w: torch.Tensor) -> torch.Tensor:
+        from prismaquant import nvfp4_cb_formats as cb
+
+        fields = cb.nvfp4_cb_fields(
+            w.float(), k, grid="fp4", mode="product",
+            scale_coding=cb.SCALE_CODING_TWO_TIER, encode_tier="fast")
+        out = cb.nvfp4_cb_reconstruct(fields, k, grid="fp4", mode="product")
+        return out.reshape(w.shape).to(w.dtype)
+
+    return _qdq
+
+
+def _make_nvfp4_cb_spec(k: int) -> FormatSpec:
+    # 4k+9 B per 256 weights == 32*(k//8) B of index plane + the remainder;
+    # scale_bits is per 256-weight group and must stay byte-aligned (it is:
+    # 32k + 72 - 256*(k//8) is a multiple of 8 for every integer k).
+    weight_bits = k // 8
+    scale_bits = 32 * k + 72 - 256 * weight_bits
+    return FormatSpec(
+        name=f"NVFP4_CB_K{k}",
+        exportable_to_vllm=False,
+        weight_bits=weight_bits, group_size=256,
+        scale_bits=scale_bits, scale_dtype_name="cb_two_tier_v2",
+        weight_element_dtype=f"nvfp4_cb_k{k}",
+        act_bits=None,
+        family="cb", min_capability_sm=100,
+        autoround_config=(lambda k=k: dict(
+            bits=4, group_size=256, sym=True, data_type="nvfp4_cb", cb_k=k,
+            act_bits=16, act_data_type="float")),
+        quantize_dequantize=_nvfp4_cb_qdq(k),
+        activation_quantize_dequantize=lambda x: x,
+    )
+
+
+for _cb_k in NVFP4_CB_RUNGS:
+    register_format(_make_nvfp4_cb_spec(_cb_k))
+    # Accept the program's short rung names (C13, C16, ...) at every input
+    # boundary — recipe_bytes.RUNGS / make_tier_spec.CB_RUNG_K speak that
+    # dialect and hand-written layer_configs will too.
+    FORMAT_ALIASES[f"C{_cb_k}"] = f"NVFP4_CB_K{_cb_k}"
+del _cb_k
+
+
+def nvfp4_cb_rung_k(name: str) -> int | None:
+    """Return the rung's k for a CB format name, else None."""
+    spec = REGISTRY.get(canonical_format_name(name))
+    if spec is None or spec.family != "cb":
+        return None
+    return int(spec.name.rsplit("K", 1)[-1])
+
+
 # MXFP3 / MXFP4 / MXFP8_E4M3 / MXFP8_E5M2 / MXFP6 variants
 # (OCP MX, group_size=32, E8M0 scales)
 # All MX formats use mx_scale=True so RTN models the actual E8M0 power-of-two

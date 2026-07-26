@@ -1,0 +1,464 @@
+# SPDX-License-Identifier: Apache-2.0
+# [mxfp3-patch] PrismaQuant MXFP3 Tier-2 dense Linear — CUTE DSL warp-MMA.
+"""Dense W3A16 MXFP3 Linear authored in CUTE DSL (``cutlass.cute``).
+
+Drop-in perf alternative to the Triton ``fused_mxfp3_linear``. Computes
+``Y = X @ dequant(W)^T (+ bias)`` with the fp3 weights kept **packed p3_uint4
+resident** (~3.25 bpp) in GLOBAL memory; the dequant happens inside the K-loop
+**directly into the MMA B-fragment registers** (v2) — no dense bf16 weight is
+ever materialised in global OR shared memory (resident-real invariant, same as
+the Triton Tier-2 path). Only the RAW PACKED WORDS transit smem (K-chunk
+staging for coalescing), which is strictly smaller than the packed global
+footprint — resident-real still holds.
+
+This is a weight-only MIXED-INPUT GEMM built on the warp-level
+``mma.sync.m16n8k16.row.col.f32.bf16.bf16.f32`` (``vllm.cute_utils.mma_bf16``)
++ ``ldmatrix`` idiom driven on GB10 (sm121) by
+``gdn_chunk_cutedsl/kernel_kkt_inv_uw.py`` (the register-block Newton-Schulz
+section). We deliberately do NOT use ``_tcgen05``/TMEM (SM100-only) nor the
+block-scaled ``mma.sp`` path (SM100-only on this DSL, cutlass #2800/#2867).
+
+Decode contract (VALIDATED bit-exact vs ``dequant_mxfp3`` / ``_inreg`` — the CPU
+roundtrip suite pins it; do NOT change). For logical code index ``j in [0, K)``
+of output row ``n``::
+
+    word      = weight_words[n, j // 10]           # int32, 10 codes/word
+    code      = (word >> (3 * (j % 10))) & 0x7     # 3-bit code
+    sign      = -1.0 if (code >> 2) == 1 else 1.0  # bit2 = sign
+    exp_field = code & 0x3                          # bits[0:2], e2m0
+    scale_b   = weight_scale[n, j // 32]            # uint8 E8M0
+    value     = 0.0 if exp_field == 0 else sign * 2**(exp_field - 1 + scale_b - 127)
+
+``2**int`` is exact in bf16 for the realistic exponent range; v2 constructs the
+bf16 bit pattern directly: ``((pw + 127) << 7) | (sign << 15)`` (mantissa 0) —
+bit-identical to v1's fp32 route ``recast((pw+127)<<23).to(bf16)`` because a
+pure power of two truncates losslessly.
+
+Architecture — v2 step 3 (decode-in-register + multi-warp CTA + K-chunk
+staged loads):
+    Each CTA (``num_warps`` warps) owns a [BM=16, BN] output tile; each warp
+    owns ``BN // (16 * num_warps)`` 16-wide N slabs. The K-loop steps by
+    KCHUNK=160 codes — exactly 16 packed words AND 5 E8M0 groups per row, so
+    a chunk never splits a word or a scale group. Per chunk:
+      (1) all threads cooperatively stage X[16,160] bf16 -> 10 swizzled 16x16
+          sX tiles (shared across warps — the A tile is identical for all N);
+      (2) each warp stages the RAW packed words for its rows
+          ([rows x 16] int32, row-padded to 17 to spread smem banks) and the
+          5 scale bytes per row (padded to 8) with fully COALESCED global
+          loads (64B contiguous per row-segment);
+      (3) CTA barrier; then 10 MMA k-steps: ldmatrix sX[t] -> A frag, decode
+          the staged words STRAIGHT INTO the two B-fragment registers per n8
+          half, mma_bf16 accumulate; CTA barrier before the next chunk.
+    Epilogue: acc(fp32) -> Y[16,BN] (+bias), each warp writing its own slabs.
+    Tail chunk: staging is zero-guarded; zero words decode to +0.0 and the
+    zero-padded A rows null the dead MMA lanes, so the inner 10-step loop
+    needs no dynamic bound (K % 16 == 0 always given K % 32 == 0).
+    Tuning envs: ``MXFP3_CUTEDSL_BN``, ``MXFP3_CUTEDSL_WARPS``.
+
+B-fragment register construction (replaces v1's dequant-to-smem + non-trans
+ldmatrix + interleaved (r0,r2)/(r1,r3) pairing — the settled v1 mapping IS the
+PTX mma.m16n8k16 B layout, verified equivalent):
+    lane holds column n = lane//4 of the n8 tile;
+    reg0 = bf16x2 {k0 + (lane%4)*2, +1}   (low k in low 16 bits)
+    reg1 = bf16x2 {k0 + (lane%4)*2 + 8, +9}
+Because the pair's first k is EVEN, both codes of a bf16x2 always live in the
+SAME packed word ((k%10) <= 8) and the SAME E8M0 group ((k%32) <= 30): one word
+read + one scale read per register pair. All 16 k of one MMA step share one
+scale group (k0 % 16 == 0), so the scale byte is read once per (slab, half).
+
+Perf history (decode M=8/N=8192/K=4096 packed-weight read, GB10):
+    Triton fused_mxfp3_linear:            18.2 GB/s
+    v1  (dequant-to-smem, 1 warp):         9.0-9.3 GB/s
+    v2 step 1 (decode-in-register):       10.0 GB/s
+    v2 step 2 (+ multi-warp CTA):         79.6 GB/s  (BN=64, 4 warps)
+"""
+# NOTE: NO ``from __future__ import annotations`` here — the CUTE DSL inspects
+# real annotation objects (cute.Tensor / Int32 / cutlass.Constexpr live only in
+# ``_build_kernel``'s scope); stringified annotations NameError in cute.compile.
+
+import torch
+
+from vllm.model_executor.layers.quantization.compressed_tensors.schemes.mxfp3_dequant import (  # noqa: E501
+    BYTES_PER_WORD,
+    CODES_PER_WORD,
+    FP3_VARIANTS,
+    OCP_MX_BLOCK_SIZE,
+)
+
+__all__ = ["fused_mxfp3_linear_cutedsl"]
+
+# CUTE DSL imports are done lazily inside the builder so that this module can be
+# imported (for the scheme dispatch / verify-import) on a box without the DSL.
+_KERNEL_CACHE: dict = {}
+
+# MMA tile granularity (mma.sync.m16n8k16).
+MMA_M = 16
+MMA_N = 8
+MMA_K = 16
+
+# K-chunk: 160 codes = 16 packed words = 5 E8M0 groups = 10 MMA k-steps.
+KCHUNK = 160
+WORDS_PER_CHUNK = KCHUNK // CODES_PER_WORD          # 16
+GROUPS_PER_CHUNK = KCHUNK // OCP_MX_BLOCK_SIZE      # 5
+T_STEPS = KCHUNK // MMA_K                           # 10
+# smem row padding (words / scale bytes) to spread banks across frag rows.
+WPAD = WORDS_PER_CHUNK + 1                          # 17
+SPAD = 8
+
+
+def _build_kernel(BN: int, exp_bias: int = 1, num_warps: int = 4):
+    """Compile-and-cache the CUTE DSL kernel for a given N-tile width.
+
+    Returns a callable ``launch(x2d, weight_words, scale, y, M, N, K)`` (the
+    compiled tvm-ffi function runs on the ambient torch stream; ``exp_bias`` is
+    baked at compile time). Lazily imports cutlass.cute so the module stays
+    importable without a GPU.
+    """
+    key = (BN, exp_bias, num_warps)
+    cached = _KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    import cutlass
+    from cutlass import BFloat16, Float32, Int32, Uint8, cute
+    from cutlass.cute.nvgpu import warp
+
+    from vllm.cute_utils import mma_bf16
+
+    assert BN % (16 * num_warps) == 0, "BN must be num_warps * k * 16"
+    # sX cooperative staging divides 16*KCHUNK elems evenly across the CTA.
+    assert num_warps in (1, 2, 4, 8), "num_warps must be 1/2/4/8"
+    N_SLABS = BN // (16 * num_warps)  # 16-wide slabs OWNED PER WARP
+
+    class _Mxfp3LinearKernel:
+        def __init__(self, BN: int, N_SLABS: int, exp_bias: int,
+                     num_warps: int):
+            self.BN = BN
+            self.N_SLABS = N_SLABS
+            self.exp_bias = exp_bias
+            self.num_warps = num_warps
+
+        @cute.jit
+        def __call__(
+            self,
+            mX: cute.Tensor,       # [M, K] bf16, row-major
+            mWwords: cute.Tensor,  # [N, Wwords] int32 (p3_uint4 words), row-major
+            mScale: cute.Tensor,   # [N, K//32] uint8 (E8M0), row-major
+            mY: cute.Tensor,       # [M, N] bf16 out, row-major
+            M: Int32,
+            N: Int32,
+            K: Int32,
+            stream,
+        ):
+            grid = (
+                (N + self.BN - 1) // self.BN,
+                (M + MMA_M - 1) // MMA_M,
+                1,
+            )
+            self.kernel(mX, mWwords, mScale, mY, M, N, K).launch(
+                grid=grid, block=(32 * self.num_warps, 1, 1), stream=stream
+            )
+
+        @cute.kernel
+        def kernel(
+            self,
+            mX: cute.Tensor,
+            mWwords: cute.Tensor,
+            mScale: cute.Tensor,
+            mY: cute.Tensor,
+            M: Int32,
+            N: Int32,
+            K: Int32,
+        ):
+            tid, _, _ = cute.arch.thread_idx()
+            n_blk, m_blk, _ = cute.arch.block_idx()
+            warp_id = cute.arch.make_warp_uniform(tid // 32)
+            lane_id = tid % 32
+
+            BN = cutlass.const_expr(self.BN)
+            N_SLABS = cutlass.const_expr(self.N_SLABS)
+            EXP_BIAS = cutlass.const_expr(self.exp_bias)
+            NUM_THREADS = cutlass.const_expr(self.num_warps * 32)
+            ROWS_PER_WARP = cutlass.const_expr(self.N_SLABS * 16)
+
+            m0 = m_blk * MMA_M       # this CTA's output row origin
+            n0 = n_blk * BN          # this CTA's output col origin
+            # first weight row owned by this warp
+            gn_base = n0 + warp_id * ROWS_PER_WARP
+
+            Wwords = (K + CODES_PER_WORD - 1) // CODES_PER_WORD
+            Kg = K // OCP_MX_BLOCK_SIZE
+
+            # ---- smem staging ----
+            # sX: 10 swizzled [16,16] bf16 A-tiles (one per MMA k-step of the
+            # chunk; 128B swizzle keeps ldmatrix banks conflict-free).
+            # sWw: RAW packed words [num_warps*ROWS_PER_WARP, 17] int32.
+            # sSc: E8M0 bytes [num_warps*ROWS_PER_WARP, 8] uint8.
+            swz = cute.make_swizzle(3, 4, 3)
+            smem = cutlass.utils.SmemAllocator()
+            sX_layout = cute.make_composed_layout(
+                swz, 0, cute.make_layout((MMA_M, MMA_K), stride=(MMA_K, 1))
+            )
+            sX_tiles = [
+                smem.allocate_tensor(BFloat16, sX_layout.outer,
+                                     byte_alignment=128,
+                                     swizzle=sX_layout.inner)
+                for _ in range(T_STEPS)
+            ]
+            sWw = smem.allocate_array(Int32,
+                                      self.num_warps * self.N_SLABS * 16 * WPAD)
+            sSc = smem.allocate_array(Uint8,
+                                      self.num_warps * self.N_SLABS * 16 * SPAD)
+
+            # ldmatrix copy atom (bf16, 4x 8x8 matrices = one 16x16 tile) and
+            # the per-tile partition views (reference idiom).
+            ldsm_op = warp.LdMatrix8x8x16bOp(num_matrices=4)
+            ldsm_atom = cute.make_copy_atom(ldsm_op, BFloat16)
+            sX_ldsm = []
+            for t in range(T_STEPS):
+                v = cute.logical_divide(sX_tiles[t],
+                                        (16, cute.make_layout((8, 2))))
+                sX_ldsm.append(
+                    v[(lane_id % 16, None), ((None, lane_id // 16), None)])
+
+            # accumulator: one (4,2) fp32 frag per owned 16-wide N slab.
+            # Python LIST of flat frags (N_SLABS is a trace-time int); col-major
+            # (4,2) keeps [None, h] contiguous for the mma c-operand.
+            accs = [
+                cute.make_rmem_tensor((4, 2), Float32)
+                for _ in range(self.N_SLABS)
+            ]
+            # NOTE: must be range_constexpr — the DSL AST rewriter turns plain
+            # range() into a traced loop whose var can't index a Python list.
+            for s in cutlass.range_constexpr(N_SLABS):
+                for a in cutlass.range_constexpr(4):
+                    for b in cutlass.range_constexpr(2):
+                        accs[s][a, b] = Float32(0.0)
+
+            A_bf16 = cute.make_rmem_tensor(8, BFloat16)   # A frag (16x16 tile)
+            A_u32 = cute.recast_tensor(A_bf16, cutlass.Uint32)  # 4 u32
+            # B fragment for one n8 MMA: 2x u32 (Int32 rmem; mma_bf16 feeds the
+            # raw i32 to the "r" constraints — bit pattern is what matters).
+            Bp = cute.make_rmem_tensor(2, Int32)
+
+            # PTX mma.m16n8k16 B-fragment coords for this lane (constants).
+            frag_n = lane_id // 4        # column within the n8 tile
+            frag_k = (lane_id % 4) * 2   # even k offset of the bf16x2 pair
+
+            num_chunks = (K + KCHUNK - 1) // KCHUNK
+            for ch in range(num_chunks):
+                kc = ch * KCHUNK               # chunk code origin
+                w0 = ch * WORDS_PER_CHUNK      # chunk word origin
+                g0 = ch * GROUPS_PER_CHUNK     # chunk scale-group origin
+
+                # (1) stage X[16,KCHUNK] -> the 10 sX tiles (all threads).
+                for e in cutlass.range_constexpr(
+                        (MMA_M * KCHUNK) // NUM_THREADS):
+                    idx = e * NUM_THREADS + tid
+                    r = idx // KCHUNK
+                    c = idx % KCHUNK
+                    gm = m0 + r
+                    gk = kc + c
+                    xv = BFloat16(0.0)
+                    if (gm < M) and (gk < K):
+                        xv = mX[gm, gk]
+                    sX_tiles[c // MMA_K][r, c % MMA_K] = xv
+
+                # (2) stage this warp's packed words (coalesced 64B row
+                #     segments) + scale bytes; zero-fill out-of-bounds.
+                for e in cutlass.range_constexpr(
+                        (ROWS_PER_WARP * WORDS_PER_CHUNK) // 32):
+                    idx = e * 32 + lane_id
+                    rl = idx // WORDS_PER_CHUNK
+                    w = idx % WORDS_PER_CHUNK
+                    gn = gn_base + rl
+                    wv = Int32(0)
+                    if (gn < N) and ((w0 + w) < Wwords):
+                        wv = mWwords[gn, w0 + w]
+                    sWw[(warp_id * ROWS_PER_WARP + rl) * WPAD + w] = wv
+
+                for e in cutlass.range_constexpr(
+                        (ROWS_PER_WARP * GROUPS_PER_CHUNK + 31) // 32):
+                    idx = e * 32 + lane_id
+                    if idx < ROWS_PER_WARP * GROUPS_PER_CHUNK:
+                        rl = idx // GROUPS_PER_CHUNK
+                        g = idx % GROUPS_PER_CHUNK
+                        gn = gn_base + rl
+                        sv = Uint8(0)
+                        if (gn < N) and ((g0 + g) < Kg):
+                            sv = mScale[gn, g0 + g]
+                        sSc[(warp_id * ROWS_PER_WARP + rl) * SPAD + g] = sv
+
+                cute.arch.sync_threads()
+
+                # (3) 10 MMA k-steps off the staged chunk.
+                for t in cutlass.range_constexpr(T_STEPS):
+                    # ldmatrix A for this k-step (3-index slice collapses the
+                    # divided view to the rank-1 8-elem per-lane fragment).
+                    cute.copy(ldsm_atom, sX_ldsm[t][0, None, 0], A_bf16)
+
+                    for s in cutlass.range_constexpr(N_SLABS):
+                        for h in cutlass.range_constexpr(2):
+                            rl = s * 16 + h * 8 + frag_n
+                            rbase = (warp_id * ROWS_PER_WARP + rl)
+                            # one E8M0 group covers the whole 16-k step
+                            scale_b = (Int32(sSc[rbase * SPAD + (t // 2)])
+                                       & Int32(0xFF))
+                            ebase = scale_b - Int32(EXP_BIAS)
+                            for r in cutlass.range_constexpr(2):
+                                ko = t * MMA_K + frag_k + r * 8
+                                word = sWw[rbase * WPAD
+                                           + ko // CODES_PER_WORD]
+                                shift = (ko % CODES_PER_WORD) * 3
+                                # even code -> low 16 bits
+                                c0 = (word >> shift) & Int32(0x7)
+                                e0 = c0 & Int32(0x3)
+                                nz0 = (e0 + Int32(3)) >> Int32(2)
+                                h0 = (((e0 + ebase) << Int32(7))
+                                      | ((c0 & Int32(0x4)) << Int32(13))) * nz0
+                                # odd code (same word/group: pair k is even)
+                                c1 = (word >> (shift + Int32(3))) & Int32(0x7)
+                                e1 = c1 & Int32(0x3)
+                                nz1 = (e1 + Int32(3)) >> Int32(2)
+                                h1 = (((e1 + ebase) << Int32(7))
+                                      | ((c1 & Int32(0x4)) << Int32(13))) * nz1
+                                Bp[r] = h0 | (h1 << Int32(16))
+                            accs[s][None, h] = mma_bf16(A_u32, Bp,
+                                                        accs[s][None, h])
+
+                cute.arch.sync_threads()
+
+            # ---- epilogue: mma.m16n8 D-fragment -> Y[16, BN] ----
+            # thread t holds D[row, col] for row in {t//4, t//4+8},
+            # col-pair {(t%4)*2, (t%4)*2+1}; acc[s,:,h] = the h-th n8 tile of slab s.
+            row_a = lane_id // 4
+            row_b = row_a + 8
+            col_base = (lane_id % 4) * 2
+            for s in cutlass.range_constexpr(N_SLABS):
+                for h in cutlass.range_constexpr(2):       # two n8 tiles per slab
+                    ncol0 = (n0 + (warp_id * N_SLABS + s) * 16
+                             + h * 8 + col_base)
+                    # acc layout (4,): [row_a c0, row_a c1, row_b c0, row_b c1]
+                    va = accs[s][None, h]
+                    if (m0 + row_a) < M:
+                        if ncol0 < N:
+                            mY[m0 + row_a, ncol0] = va[0].to(BFloat16)
+                        if (ncol0 + 1) < N:
+                            mY[m0 + row_a, ncol0 + 1] = va[1].to(BFloat16)
+                    if (m0 + row_b) < M:
+                        if ncol0 < N:
+                            mY[m0 + row_b, ncol0] = va[2].to(BFloat16)
+                        if (ncol0 + 1) < N:
+                            mY[m0 + row_b, ncol0 + 1] = va[3].to(BFloat16)
+
+        @staticmethod
+        def build(BN: int, N_SLABS: int, exp_bias: int, num_warps: int):
+            from quack.compile_utils import make_fake_tensor  # noqa: PLC0415
+
+            # sym_int is for FAKE-TENSOR SHAPE dims only; scalar dynamic args
+            # are traced from concrete Int32 samples (reference: kkt_inv_uw
+            # passes Int32(148) for its dynamic num_sms).
+            sM = cute.sym_int()
+            sN = cute.sym_int()
+            sK = cute.sym_int()
+            sWwords = cute.sym_int()
+            sKg = cute.sym_int()
+            mX = make_fake_tensor(BFloat16, (sM, sK), divisibility=16)
+            mW = make_fake_tensor(Int32, (sN, sWwords), divisibility=1)
+            mS = make_fake_tensor(cutlass.Uint8, (sN, sKg), divisibility=1)
+            mY = make_fake_tensor(BFloat16, (sM, sN), divisibility=16)
+            stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+            inst = _Mxfp3LinearKernel(BN, N_SLABS, exp_bias, num_warps)
+            return cute.compile(
+                inst, mX, mW, mS, mY,
+                Int32(MMA_M), Int32(BN), Int32(OCP_MX_BLOCK_SIZE), stream,
+                options="--enable-tvm-ffi",
+            )
+
+    compiled = _Mxfp3LinearKernel.build(BN, N_SLABS, exp_bias, num_warps)
+    _KERNEL_CACHE[key] = compiled
+    return compiled
+
+
+def _choose_config(N: int) -> tuple[int, int]:
+    """Pick (BN, num_warps). Env-overridable for tuning A/Bs."""
+    import os
+    bn_env = os.environ.get("MXFP3_CUTEDSL_BN")
+    warps_env = os.environ.get("MXFP3_CUTEDSL_WARPS")
+    if bn_env and warps_env:
+        return int(bn_env), int(warps_env)
+    for bn in (64, 128, 32, 16):
+        if N % bn == 0:
+            BN = bn
+            break
+    else:
+        BN = 16  # N guarded by bounds checks otherwise
+    num_warps = min(2, BN // 16)
+    return BN, num_warps
+
+
+def fused_mxfp3_linear_cutedsl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    variant: str,
+    k: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dense W3A16 MXFP3 Linear via CUTE DSL: ``Y = X @ dequant(W)^T (+ bias)``.
+
+    Signature matches ``mxfp3_linear_triton.fused_mxfp3_linear`` exactly so it is
+    a drop-in for the Tier-2 scheme.
+
+    Args:
+        x: ``[*, K]`` bf16 (or fp16) activations.
+        weight: ``[N, ceil(K/10)*4]`` uint8 p3_uint4 packed weights (resident).
+        weight_scale: ``[N, K//32]`` uint8 E8M0 group scales.
+        variant: ``"fp3_e2m0"``.
+        k: logical reduction dim (fp3 code count).
+        bias: optional ``[N]`` bias.
+
+    Returns:
+        ``[*, N]`` in the activation dtype.
+    """
+    if variant not in FP3_VARIANTS:
+        raise ValueError(f"unknown fp3 variant {variant!r}")
+    if x.dtype != torch.bfloat16:
+        # v2 targets bf16 MMA; fall back is the caller's Triton path.
+        raise NotImplementedError("cutedsl mxfp3 supports bf16 activations")
+    lead = x.shape[:-1]
+    K = x.shape[-1]
+    if K != k:
+        raise ValueError(f"activation K={K} disagrees with declared k={k}")
+    if K % OCP_MX_BLOCK_SIZE != 0:
+        raise ValueError(f"K={K} must be a multiple of {OCP_MX_BLOCK_SIZE}")
+    words_per_k = (k + CODES_PER_WORD - 1) // CODES_PER_WORD
+    if weight.shape[1] != words_per_k * BYTES_PER_WORD:
+        raise ValueError(
+            f"weight last dim {weight.shape[1]} inconsistent with k={k}"
+        )
+    if weight_scale.shape[1] != k // OCP_MX_BLOCK_SIZE:
+        raise ValueError(
+            f"scale shape {tuple(weight_scale.shape)} inconsistent with k={k}"
+        )
+    assert weight.dtype == torch.uint8 and weight.is_contiguous()
+
+    x2d = x.reshape(-1, K).contiguous()
+    M = x2d.shape[0]
+    N = weight.shape[0]
+    e_bits, _ = FP3_VARIANTS[variant]
+    exp_bias = (1 << (e_bits - 1)) - 1  # == 1 for e2m0
+
+    # uint8 p3_uint4 bytes -> int32 words for the coalesced word load.
+    weight_words = weight.view(torch.int32).reshape(N, words_per_k).contiguous()
+    y = torch.empty(M, N, dtype=x.dtype, device=x.device)
+
+    BN, num_warps = _choose_config(N)
+    compiled = _build_kernel(BN, exp_bias, num_warps)
+    # tvm-ffi env stream: the compiled fn runs on the ambient torch stream and
+    # takes NO stream arg at runtime (reference: kkt_inv_uw_cutedsl callsite).
+    compiled(x2d, weight_words, weight_scale, y, M, N, K)
+
+    if bias is not None:
+        y += bias
+    return y.reshape(*lead, N)

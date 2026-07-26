@@ -258,6 +258,27 @@ fi
 : "${VALIDATED_SOURCE_PREFETCH_WORKERS:=2}"
 : "${VALIDATED_FRONTIER_KL_CUDA_GRAPHS:=auto}"
 : "${VALIDATED_DISABLE_FROZEN_WEIGHT_CACHE:=0}"
+# Task #38 — streaming BF16 teacher for the measured-KL reference. 'auto'
+# streams the teacher reference layer-by-layer from disk (never materializing
+# the whole model) ONLY when the resident full teacher load fails its memory
+# preflight — the 295B/HY3 case where the 597.6 GB BF16 teacher cannot sit
+# resident on a 121 GB GB10; 35B-class runs that fit stay on the resident
+# forward unchanged. 'on' forces streaming (used by the validation gate to
+# compare streamed vs resident logits); 'off' restores the pre-#38 behavior.
+# The reference is computed ONCE and cached (reused across every Pareto point).
+: "${VALIDATED_STREAMING_TEACHER:=auto}"
+# Cache dir for the streaming teacher reference (keyed by model+calib+scope).
+# Empty -> validate_assignments_kl defaults it to <work-dir>/streaming_teacher.
+: "${VALIDATED_STREAMING_TEACHER_CACHE:=}"
+# Offload the teacher's cross-layer hidden state to a disk memmap between
+# layers (PROBE_ACT_MEMMAP-style). 'auto' defers to the size threshold; inert
+# on typical per-window calib shapes.
+: "${VALIDATED_STREAMING_TEACHER_ACT_OFFLOAD:=auto}"
+# Task #38 gap #2 — DISK budget (GiB) for the rendered-student cache: LRU-evict
+# rendered decoder-layer shards past this bound (35B ~60-93 GB; 295B projects
+# several hundred GB). 0 disables. INDEPENDENT of PRODUCTION_CACHE_LRU_GB, which
+# bounds RAM (~12 GiB) on the unified pool — this knob is DISK only.
+: "${VALIDATED_RENDER_CACHE_BUDGET_GB:=0}"
 # hooks materializes every assignment via forward hooks in one process
 # (fast, but model + full render set must co-reside: OOMs on 35B-class MoE
 # in the 128 GB unified pool). inplace loops one validate_assignments_kl
@@ -1131,7 +1152,14 @@ PY
       --production-cache-lru-gb "$PRODUCTION_CACHE_LRU_GB"
       --production-cache-prefetch "$PRODUCTION_CACHE_PREFETCH"
       --production-cache-prefetch-workers "$PRODUCTION_CACHE_PREFETCH_WORKERS"
+      --activation-cache-dir "${WORK_DIR}/act"
+      --streaming-teacher "$VALIDATED_STREAMING_TEACHER"
+      --streaming-teacher-act-offload "$VALIDATED_STREAMING_TEACHER_ACT_OFFLOAD"
+      --render-cache-budget-gb "$VALIDATED_RENDER_CACHE_BUDGET_GB"
     )
+    if [[ -n "$VALIDATED_STREAMING_TEACHER_CACHE" ]]; then
+      VAK_COMMON_ARGS+=(--streaming-teacher-cache "$VALIDATED_STREAMING_TEACHER_CACHE")
+    fi
     if [[ "$VALIDATED_DISABLE_FROZEN_WEIGHT_CACHE" != "0" && "$VALIDATED_DISABLE_FROZEN_WEIGHT_CACHE" != "false" && "$VALIDATED_DISABLE_FROZEN_WEIGHT_CACHE" != "False" ]]; then
       VAK_COMMON_ARGS+=(--disable-frozen-weight-cache)
     fi

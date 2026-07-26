@@ -175,51 +175,56 @@ def _mask_cuda_queries_during_meta_init(log_prefix: str):
 
 
 def _init_rotary_inplace(base_model: nn.Module, device: torch.device,
-                         dtype: torch.dtype) -> None:
+                         dtype: torch.dtype) -> dict[str, str]:
     """Populate deterministic rotary buffers on a meta-built skeleton.
 
-    Most architectures expose one set of rotary parameters keyed by
-    `inv_freq` / `original_inv_freq` — handled by the default branch.
-    Architectures with multi-layer-type rotaries (DSv4, Gemma3) override
-    via `ModelProfile.init_rotaries(...)` to register `<name>_inv_freq`
-    buffers per layer-type (refactor #32).
+    Rotary frequencies are NON-PERSISTENT buffers: they are absent from the
+    checkpoint, so `from_pretrained` never writes them and they stay on `meta`
+    (or, on some transformers builds, land all-zero — the #38 "no rope at all"
+    episode). This rebuilds them on the real device.
+
+    Dispatch order:
+
+      1. `ModelProfile.init_rotaries(...)` — architectures that own the whole
+         job (DSv4's multi-layer-type pattern, Gemma4's class re-init;
+         refactor #32). Returning True ends dispatch.
+      2. `rope_streaming.init_rotary_module(...)` — the generic, config-driven
+         construction, covering EVERY rotary the model hangs off the base
+         (not just the first): default rope, partial-rotary, mRoPE, and the
+         scaled types (yarn / linear / dynamic / llama3 / longrope), flat or
+         keyed per layer type. All frequencies come from transformers' own
+         `ROPE_INIT_FUNCTIONS` / the rotary class's own
+         `compute_default_rope_parameters` — never a local reimplementation.
+
+    Returns `{attr_name: mode}` describing which construction each rotary took,
+    for logging. Raises `RopeInitError` if any rotary is left on `meta`.
     """
-    rotary = _get_rotary(base_model)
-    if rotary is None:
-        return
-    cfg = getattr(rotary, "config", None)
-    if cfg is None:
-        return
-    try:
-        rope_init_fn = rotary.compute_default_rope_parameters
-    except AttributeError:
-        return
+    from .rope_streaming import find_rotary_modules, init_rotary_module
 
-    # Profile-driven dispatch first. If the profile fully handled rotary
-    # init (DSv4 multi-layer-type pattern), exit. Otherwise fall through.
-    try:
-        from .model_profiles import profile_from_model
-        if profile_from_model(base_model).init_rotaries(rotary, cfg, device, dtype):
-            return
-    except Exception:
-        # Defensive: fall through to default if profile dispatch breaks.
-        pass
+    rotaries = find_rotary_modules(base_model)
+    if not rotaries:
+        return {}
 
-    if hasattr(rotary, "reset_rope_cache"):
-        rotary.reset_rope_cache(device)
-        return
+    primary = _get_rotary(base_model)
+    cfg = getattr(primary, "config", None) if primary is not None else None
+    if cfg is not None:
+        # Profile-driven dispatch first. If the profile fully handled rotary
+        # init (DSv4 multi-layer-type pattern), exit. Otherwise fall through.
+        try:
+            from .model_profiles import profile_from_model
+            if profile_from_model(base_model).init_rotaries(
+                    primary, cfg, device, dtype):
+                return {"__profile__": "profile"}
+        except Exception:
+            # Defensive: fall through to the generic path if profile
+            # dispatch breaks.
+            pass
 
-    # Single-rope path (the common case for Qwen / MiniMax / DSv3).
-    inv_freq, attention_scaling = rope_init_fn(cfg, device)
-    rotary.register_buffer("inv_freq", inv_freq.to(
-        dtype=torch.float32, device=device), persistent=False)
-    if hasattr(rotary, "original_inv_freq"):
-        rotary.register_buffer(
-            "original_inv_freq",
-            inv_freq.to(dtype=torch.float32, device=device).clone(),
-            persistent=False,
-        )
-    rotary.attention_scaling = attention_scaling
+    modes: dict[str, str] = {}
+    for name, rotary in rotaries:
+        modes[name] = init_rotary_module(
+            rotary, getattr(rotary, "config", None), device, dtype)
+    return modes
 
 
 def _safetensors_cache_dtype_bytes(dtype_name: str,
@@ -768,9 +773,10 @@ def _build_streaming_context(model_path: str, *,
         dtype,
         fp8_scale_inv_map=fp8_scale_inv_map,
     )
-    _init_rotary_inplace(base_model, device, dtype)
+    rope_modes = _init_rotary_inplace(base_model, device, dtype)
+    rope_desc = ", ".join(f"{k}={v}" for k, v in (rope_modes or {}).items()) or "none"
     print(f"{log_prefix} head materialized ({loaded_head} tensors, "
-          f"rotary re-init) in {time.time()-t0:.1f}s", flush=True)
+          f"rotary re-init: {rope_desc}) in {time.time()-t0:.1f}s", flush=True)
 
     # Constructor-derived NON-PERSISTENT head buffers (e.g. gemma4_unified's
     # `embed_scale = sqrt(hidden)`) are absent from the checkpoint, so
@@ -863,7 +869,17 @@ def _build_streaming_context(model_path: str, *,
           f"{sum(len(r) for r in install_resolvers)} tensors across "
           f"{num_layers} layers in {time.time()-t_res:.1f}s", flush=True)
 
-    free_bytes = psutil.virtual_memory().available
+    # CGROUP-AWARE available memory (min of host MemAvailable and the container's
+    # remaining --memory budget). The layer-cache budget below is
+    # ``free_bytes - headroom``; reading host free here let the autoscale size an
+    # 88 GiB cache under a 100 GiB ``--memory`` cap (task #38 Gate B), which then
+    # OOM-killed the run. Sizing against the cgroup makes that impossible by
+    # construction. Falls back to host psutil if autoscale is unavailable.
+    try:
+        from .autoscale import _available_ram_bytes as _cgroup_aware_available
+        free_bytes = _cgroup_aware_available()
+    except Exception:
+        free_bytes = psutil.virtual_memory().available
     # Resolve headroom: env override > explicit arg > autoscale > legacy 75 GB default.
     resolved_headroom_gb = cache_headroom_gb
     autoscale_diag = None

@@ -3818,6 +3818,140 @@ def _gptq_obs_rounding_mxfp4(
     return q_out.contiguous(), scale_out.contiguous(), dequant.contiguous()
 
 
+def _gptq_obs_rounding_mxfp3(
+    weight: torch.Tensor,
+    activations: torch.Tensor,
+    fmt: str,
+    *,
+    group_size: int = 32,
+    damp: float | None = None,
+    clip_threshold: float | None = None,
+    clip_rescale: str | None = None,
+    fisher_row_weights: torch.Tensor | None = None,
+    static_act_order: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """GPTQ one-shot OBS rounding for MXFP3 (fp3_e2m0) weights.
+
+    Structurally identical to :func:`_gptq_obs_rounding_mxfp4` — the Hessian is
+    built from the cached calibration activations, per-group E8M0 scales are
+    taken from the ORIGINAL weight (so ``weight_scale`` stays byte-identical to
+    the RTN export and only the packed codes change), Cholesky ``H^-1`` drives a
+    columnwise OBS update, and each column is snapped to the fp3 grid with the
+    exact bucketize/tie-break of :func:`_mxfp3_grouped_codec`. Returns the
+    directly-exportable triple ``(p3_uint4 packed bytes, E8M0 scale, served
+    dequant)``, matching the RTN codec's schema so the do-no-harm comparison at
+    the call site is apples-to-apples.
+
+    This is the pipeline integration of the standalone ``gptq_mxfp3_render.py``
+    (which produced the agentic-recovering 3-bit weights: RTN Planning 0/6 ->
+    GPTQ 5/6); wiring it here lets the allocator BOTH score fp3 by its GPTQ
+    error (correct placement) AND export fp3 with GPTQ (correct quality).
+    """
+    fmt_u = _canonical_export_format(fmt)
+    if fmt_u not in MXFP3_FORMATS:
+        raise ValueError(f"not an MXFP3 format: {fmt}")
+    variant = _MXFP3_ELEMENT_DTYPE[fmt_u]
+
+    W = weight.to(torch.float32).clone()
+    rows, cols = W.shape
+    if cols % group_size != 0:
+        raise ValueError(f"MXFP3 GPTQ requires group_size={group_size} ∤ {cols}")
+
+    X = _activation_matrix_for_gptq(
+        activations,
+        cols,
+        device=W.device,
+        clip_threshold=clip_threshold,
+        clip_rescale=clip_rescale,
+        row_weights=fisher_row_weights,
+    )
+    if damp is None:
+        damp = _resolve_gptq_fixed_damp()
+    H = X.t() @ X
+    # Dead-channel handling identical to the mxfp4/nvfp4 GPTQ paths: detect
+    # diag(H) <= 0 before damping, exclude dead entries from the damp mean,
+    # give dead diagonals an identity entry, never destroy their weights.
+    diag0 = torch.diagonal(H)
+    dead = diag0 <= 0
+    alive = ~dead
+    diag_mean = (
+        diag0[alive].mean() if bool(alive.any()) else diag0.new_ones(())
+    ).clamp_min(1e-12)
+    if dead.any():
+        H[dead, dead] = 1.0
+    H.diagonal().add_(float(damp) * diag_mean)
+    col_importance = torch.diagonal(H).detach().clone().clamp_min(1e-12)
+
+    # Per-group E8M0 scale from the ORIGINAL weight (== RTN scale, byte-exact).
+    grouped = W.reshape(rows, cols // group_size, group_size)
+    scale_out = _mxfp3_grouped_codec(grouped, fmt_u).scale  # uint8 [rows, G]
+    scale_by_col = e8m0_to_scale(
+        scale_out, device=W.device,
+    ).repeat_interleave(group_size, dim=1)
+
+    inverse_perm: torch.Tensor | None = None
+    if static_act_order:
+        perm = torch.argsort(col_importance, descending=True)
+        inverse_perm = torch.empty_like(perm)
+        inverse_perm[perm] = torch.arange(cols, device=W.device)
+        W = W.index_select(1, perm).contiguous()
+        H = H.index_select(0, perm).index_select(1, perm).contiguous()
+        scale_by_col = scale_by_col.index_select(1, perm).contiguous()
+
+    def _rtn_triple() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q_rtn, s_rtn = quantize_dequantize_mxfp3(
+            weight.to(torch.float32), fmt_u, group_size=group_size,
+        )
+        dq_rtn = _mxfp3_dequantize_2d(
+            q_rtn, s_rtn, fmt_u, cols, group_size=group_size,
+        )
+        return q_rtn, s_rtn, dq_rtn
+
+    try:
+        L = torch.linalg.cholesky(H)
+        Hinv = torch.cholesky_inverse(L)
+        U = torch.linalg.cholesky(Hinv, upper=True)
+        del L, Hinv, H
+    except Exception:
+        return _rtn_triple()
+
+    cb, code_lut = _fp3_value_code_tables(variant)
+    cb = cb.to(device=W.device)
+    code_lut = code_lut.to(device=W.device)
+    codes_work = torch.empty((rows, cols), device=W.device, dtype=torch.uint8)
+
+    def _quantize_mxfp3_col(col: torch.Tensor, col_idx: int) -> torch.Tensor:
+        scale = scale_by_col[:, col_idx].clamp_min(1e-12)
+        x = (col / scale).contiguous()
+        idx = torch.bucketize(x, cb)
+        idx_lo = (idx - 1).clamp_min(0)
+        idx_hi = idx.clamp_max(cb.numel() - 1)
+        lo = cb[idx_lo]
+        hi = cb[idx_hi]
+        choose_hi = (hi - x).abs() < (x - lo).abs()
+        chosen = torch.where(choose_hi, idx_hi, idx_lo)
+        codes_work[:, col_idx] = code_lut[chosen]
+        return cb[chosen] * scale
+
+    _gptq_columnwise_update(
+        W,
+        U,
+        block_size=_gptq_column_block_size(cols),
+        quantize_column=_quantize_mxfp3_col,
+    )
+
+    codes_out = (
+        codes_work.index_select(1, inverse_perm).contiguous()
+        if inverse_perm is not None else codes_work
+    )
+    n_words = (cols + 9) // 10
+    packed = pack_fp3_codes(codes_out).reshape(rows, n_words * 4)
+    dequant = _mxfp3_dequantize_2d(
+        packed, scale_out, fmt_u, cols, group_size=group_size,
+    )
+    return packed.contiguous(), scale_out.contiguous(), dequant.contiguous()
+
+
 def _gptq_obs_rounding_mxfp4_swept(
     weight: torch.Tensor,
     activations: torch.Tensor,
@@ -5155,11 +5289,85 @@ def _quantize_2d(
         )
         return {"weight_packed": wp, "weight_scale": ws}
     if fmt in MXFP3_FORMATS:
-        # Tier-2 serving format (p3_uint4). RTN only, bit-identical to the
-        # registry renderer (no GPTQ/scale-sweep levers wired for fp3 yet).
-        wp, ws = quantize_dequantize_mxfp3(
-            weight.to(torch.float32), fmt, group_size=32,
+        # Tier-2 serving format (p3_uint4). GPTQ/OBS when calibration
+        # activations are available (recovers the agentic quality that RTN
+        # 3-bit loses — Planning 0/6 -> 5/6), else RTN (bit-identical to the
+        # registry renderer). weight_scale stays byte-identical either way.
+        w_work = weight.to(torch.float32)
+        acts_work = acts
+        has_acts = (
+            acts_work is not None and acts_work.shape[-1] == w_work.shape[1]
         )
+
+        def _mxfp3_rtn() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            q_rtn, s_rtn = quantize_dequantize_mxfp3(w_work, fmt, group_size=32)
+            return q_rtn, s_rtn, _mxfp3_dequantize_2d(
+                q_rtn, s_rtn, fmt, w_work.shape[1], group_size=32,
+            )
+
+        if gptq_enabled and has_acts:
+            assert acts_work is not None
+
+            def _mxfp3_gptq_candidate(
+                use_static_act_order: bool,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                return _gptq_obs_rounding_mxfp3(
+                    w_work,
+                    acts_work,
+                    fmt,
+                    group_size=32,
+                    clip_threshold=act_clip_threshold,
+                    clip_rescale=act_clip_rescale,
+                    fisher_row_weights=fisher_row_weights,
+                    static_act_order=use_static_act_order,
+                )
+
+            candidates = [_mxfp3_gptq_candidate(False)]
+            if static_act_order_enabled:
+                candidates.append(_mxfp3_gptq_candidate(True))
+            wp, ws, dq = min(
+                candidates,
+                key=lambda cand: _activation_weighted_weight_error(
+                    w_work,
+                    cand[2],
+                    acts_work,
+                    clip_threshold=act_clip_threshold,
+                    clip_rescale=act_clip_rescale,
+                    row_weights=fisher_row_weights,
+                ),
+            )
+            if os.environ.get("PRISMAQUANT_DO_NO_HARM", "1") != "0":
+                try:
+                    q_rtn, s_rtn, dq_rtn = _mxfp3_rtn()
+                    err_rtn = _activation_weighted_weight_error(
+                        w_work,
+                        dq_rtn,
+                        acts_work,
+                        clip_threshold=act_clip_threshold,
+                        clip_rescale=act_clip_rescale,
+                        row_weights=fisher_row_weights,
+                    )
+                    err_work = _activation_weighted_weight_error(
+                        w_work,
+                        dq,
+                        acts_work,
+                        clip_threshold=act_clip_threshold,
+                        clip_rescale=act_clip_rescale,
+                        row_weights=fisher_row_weights,
+                    )
+                    if err_rtn < err_work:
+                        _record_do_no_harm_revert("MXFP3")
+                        if os.environ.get(
+                            "PRISMAQUANT_DO_NO_HARM_VERBOSE") == "1":
+                            print(f"[do-no-harm] {linear_name}: "
+                                  f"reverted MXFP3 to RTN "
+                                  f"(mse {err_work:.3e} → {err_rtn:.3e})",
+                                  flush=True)
+                        wp, ws = q_rtn, s_rtn
+                except Exception as _e:
+                    _record_do_no_harm_failure("MXFP3", linear_name, _e)
+        else:
+            wp, ws, _ = _mxfp3_rtn()
         return {"weight_packed": wp, "weight_scale": ws}
     if fmt == "NVFP4_2OF4":  # [nvfp4-2of4-export]
         # NVFP4 2:4-structured-sparse (GB10 sm_121a). Emits the CUTLASS-compressed

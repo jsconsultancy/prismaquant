@@ -1445,8 +1445,17 @@ def _embed_prefix(base_model: nn.Module, full_path: str) -> str:
 
 
 def _layer_attention_type(layer: nn.Module):
+    """This decoder layer's attention type, by whichever name its arch uses.
+
+    `layer_type` is the transformers-v5 convention (Gemma3/Gemma4/Qwen).
+    `attention_type` is poolside/Laguna-S-2.1's — `LagunaDecoderLayer` sets it
+    directly and `LagunaModel.forward` indexes its mask mapping with it, so the
+    values are the same `full_attention` / `sliding_attention` strings
+    `config.layer_types` uses. Without it `_call_layer` raised "per-layer
+    attention mask requires a known layer_type" on layer 0 (task #51 LG-B)."""
     return (
         getattr(layer, "layer_type", None)
+        or getattr(layer, "attention_type", None)
         or getattr(getattr(layer, "self_attn", None), "layer_type", None)
         or getattr(getattr(layer, "attention", None), "layer_type", None)
     )
@@ -1519,7 +1528,17 @@ def _compute_position_embeddings(base_model: nn.Module,
     sliding vs full with different `rope_theta`) expose `rotary.layer_types`
     and a `forward(x, position_ids, layer_type=...)`; for those we return a
     `{layer_type: (cos, sin)}` dict and `_call_layer` selects the right entry
-    per layer. Returns None if the model exposes no standalone rotary."""
+    per layer. Returns None if the model exposes no standalone rotary.
+
+    A third dialect exists: one rotary MODULE per attention type
+    (`rotary_emb` + `rotary_emb_local`, Gemma2-style). `rope_streaming`
+    recognises it and returns the same `{layer_type: (cos, sin)}` dict; it
+    returns None for every other layout, so the single-rotary lane below is
+    reached unchanged."""
+    from .rope_streaming import build_position_embeddings
+    per_module = build_position_embeddings(base_model, hidden, position_ids)
+    if per_module is not None:
+        return per_module
     rotary = _get_rotary(base_model)
     if rotary is None:
         return None
@@ -1565,6 +1584,37 @@ def _compute_attention_mask(
     cfg = getattr(base_model, "config", None)
     layer_types = tuple(getattr(cfg, "layer_types", ()) or ())
     if cfg is None or "sliding_attention" not in layer_types:
+        # Standard (non-sliding) case: mirror HF ``model.forward`` EXACTLY by
+        # building the mask through ``transformers.masking_utils.create_causal_mask``
+        # with the SAME config it will run under. That helper is
+        # attention-implementation-aware (sdpa returns an SDPA-shaped mask or
+        # ``None`` for is_causal; eager returns a ``finfo.min`` additive mask;
+        # flash returns ``None``). A hand-rolled ``-inf`` upper-triangle additive
+        # mask does NOT reproduce that pipeline: task #38 Gate A showed the
+        # streaming teacher diverging from the resident teacher, ~0 at sequence
+        # position 0 and growing monotonically with position (the signature of a
+        # mask/attention reconstruction mismatch), on both a linear-attn hybrid
+        # and the pure-self_attn HY3 production arch. Reuse HF's own code rather
+        # than reimplement it. Fall back to the legacy additive mask only when
+        # ``create_causal_mask`` is unavailable (very old transformers).
+        try:
+            from transformers.masking_utils import create_causal_mask
+        except Exception:
+            create_causal_mask = None
+        if cfg is not None and create_causal_mask is not None:
+            try:
+                return create_causal_mask(
+                    config=cfg,
+                    inputs_embeds=hidden,
+                    attention_mask=attention_mask,
+                    past_key_values=past_key_values,
+                    position_ids=position_ids,
+                )
+            except Exception:
+                # Extremely defensive: never let mask construction hard-fail the
+                # streaming forward; the legacy additive mask keeps it running
+                # (correctness is then re-checked by Gate A).
+                pass
         return _make_causal_mask(hidden.size(1), hidden.device, hidden.dtype)
 
     try:

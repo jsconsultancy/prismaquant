@@ -804,14 +804,37 @@ class ModelProfile(ABC):
     def init_rotaries(self, rotary, cfg, device, dtype) -> bool:
         """Optionally populate rotary buffers on a meta-built skeleton.
         Return True if the profile fully handled init (the caller skips
-        its default path), or False to fall through to the standard
-        single-rope flow.
+        its default path), or False to fall through to the generic flow.
 
-        DSv4 / Gemma3 return True after registering per-layer-type
-        `<name>_inv_freq` buffers (the rotary has a `layer_types` tuple
-        like `("main", "compress")`).
+        DSv4 returns True after registering per-layer-type `<name>_inv_freq`
+        buffers whose layer types (`("main", "compress")`) are NOT the config's
+        `layer_types` and so cannot be derived from `rope_parameters`.
 
-        Default: False (single-rope path)."""
+        OVERRIDE ONLY FOR ROPE THE CONFIG DOES NOT DESCRIBE. Since the rope
+        generalization, `rope_streaming.init_rotary_module` (the fall-through)
+        already handles, driven purely by config:
+
+          * `rope_type` in {default, linear, dynamic, yarn, llama3, longrope,
+            ...} — anything transformers' `ROPE_INIT_FUNCTIONS` registers;
+          * `partial_rotary_factor` (via the rotary CLASS's own
+            `compute_default_rope_parameters`, which some archs override to
+            apply it and others do not);
+          * mRoPE (`mrope_section` is a plain attribute set by `__init__`;
+            only `inv_freq` needs rebuilding);
+          * per-layer-type rope — `config.rope_parameters` nested under
+            `config.layer_types`, buffers `<layer_type>_inv_freq` (Gemma3 and
+            poolside/Laguna-S-2.1: YaRN + partial rotary on the full-attention
+            layers, default full rotary on the sliding-window layers);
+          * several rotary MODULES, one per attention type (`rotary_emb` +
+            `rotary_emb_local`).
+
+        A profile hook is therefore needed only for a rotary whose frequencies
+        cannot be read off the config at all (custom `trust_remote_code`
+        constructor state), and even then `Gemma4Profile.init_rotaries`'s
+        "re-run the class's own `__init__` on the target device" is usually the
+        whole implementation.
+
+        Default: False (generic config-driven path)."""
         return False
 
     def expand_hidden_for_layers(self, hidden, base_model):

@@ -1387,6 +1387,11 @@ def _format_supports_render_mechanism(fmt: str, mechanism: str) -> bool:
         return mech in {"gptq", "static_act_order"} or (
             mech == "scale_sweep" and fmt_u == "MXFP8_E4M3"
         )
+    if fmt_u == "MXFP3_E2M0":
+        # fp3 GPTQ/OBS is wired (_gptq_obs_rounding_mxfp3) so the allocator
+        # SCORES fp3 by its GPTQ error (correct placement), matching how it is
+        # exported. No damp-sweep / joint_scale_opt for fp3 yet.
+        return mech in {"gptq", "static_act_order"}
     return False
 
 
@@ -2025,6 +2030,18 @@ def render_production_weight(
                             fisher_row_weights=fisher_row_weights,
                             static_act_order=use_static_act_order,
                         )
+                elif fmt == "MXFP3_E2M0":
+                    # fp3 has no swept/joint variant; single GPTQ candidate.
+                    _q, _s, candidate = enc._gptq_obs_rounding_mxfp3(
+                        reference,
+                        acts_for_render,
+                        fmt,
+                        group_size=32,
+                        clip_threshold=act_clip_threshold,
+                        clip_rescale=clip_rescale,
+                        fisher_row_weights=fisher_row_weights,
+                        static_act_order=use_static_act_order,
+                    )
                 elif use_damp_sweep:
                     _q, _s, candidate = enc._gptq_obs_rounding_fp8_like_swept(
                         reference,

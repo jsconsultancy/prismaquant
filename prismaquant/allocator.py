@@ -86,8 +86,10 @@ import csv
 import hashlib
 import json
 import math
+import os
 import pickle
 import re
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -120,6 +122,7 @@ from .serving_profiles import (
     serving_profile_names,
 )
 from .decision_units import block_id_from_qname
+from .layer_config import strip_weight
 from .schemas import validate_cost_payload, validate_probe_payload
 
 
@@ -567,6 +570,220 @@ def apply_mtp_format_override(
 def _is_mtp_linear(name: str) -> bool:
     """True when `name` refers to an MTP Linear-like quantization target."""
     return str(name).startswith("mtp.")
+
+
+# ---------------------------------------------------------------------------
+# Graded-codebook rung cost rows
+# ---------------------------------------------------------------------------
+# The CB ladder is the only near-continuous bpp axis this stack has (k=8..24 is
+# 1.28-3.28 bpp in 0.125-bpp steps), and the DP knapsack is built to exploit
+# exactly that. What blocks it is not the solve — that is sub-second — it is
+# producing the DP's INPUT ROWS: rendering each candidate stack at each rung at
+# the quality tier runs 80-716 s/layer, so a full 8-rung sweep over a 79-layer
+# MoE body is days of GPU (audit §5.7: "stop scoping 'just register a
+# FormatSpec' as if it were the work").
+#
+# So the rungs are priced from a MODEL fitted to whatever rungs the cost pass
+# did measure, and every synthesized row says so in `cost_source`. The model is
+# the high-resolution vector-quantizer law: a rung spends k index bits per
+# 8-weight subvector, i.e. rate R = k/8 bits/weight, and VQ distortion falls as
+# 2^(-2R) = 2^(-k/4). It cannot fall forever — the codebook entries are
+# E2M1-grid-valued, so as k grows the CB tile converges on the plain
+# RTN-nearest NVFP4 assignment and its error converges on NVFP4's. Hence
+#
+#     dloss(k) = floor + a * 2^(-beta*k),   floor = the measured NVFP4 dloss
+#
+# with beta pinned at the theoretical 1/4 when only one CB anchor exists, and
+# fitted in log space when two or more do. An estimated row is a PRIOR, not a
+# measurement: it is good enough to decide which rungs are worth rendering, and
+# is not evidence for shipping one.
+_CB_RUNG_THEORETICAL_BETA = 0.25
+
+
+def estimate_cb_rung_costs(
+    costs: dict,
+    stats: dict,
+    *,
+    rungs: "tuple[int, ...] | None" = None,
+) -> dict:
+    """Fill in unmeasured CB rung cost rows from the measured ones.
+
+    Mutates ``costs`` in place, adding one entry per (Linear, missing rung)
+    that carries ``predicted_dloss`` and ``cost_source='cb_rung_model'``.
+    Linears with no measured CB rung are skipped entirely — the model
+    interpolates a measured curve, it does not invent one. Returns a summary
+    dict (also the payload of ``--cb-rung-cost-report``).
+    """
+    from .allocator_candidates import cost_entry_predicted_dloss
+
+    want = tuple(rungs) if rungs is not None else fr.NVFP4_CB_RUNGS
+    per_name: dict[str, dict] = {}
+    n_added = 0
+    n_skipped_no_anchor = 0
+    for name, row in costs.items():
+        stats_entry = stats.get(name)
+        if not isinstance(stats_entry, dict) or not isinstance(row, dict):
+            continue
+        anchors = []
+        for fmt, entry in row.items():
+            k = fr.nvfp4_cb_rung_k(fmt)
+            if k is None or not isinstance(entry, dict) or "error" in entry:
+                continue
+            anchors.append((k, cost_entry_predicted_dloss(stats_entry, entry)))
+        if not anchors:
+            n_skipped_no_anchor += 1
+            continue
+        anchors.sort()
+        nv = row.get("NVFP4")
+        floor = (
+            cost_entry_predicted_dloss(stats_entry, nv)
+            if isinstance(nv, dict) and "error" not in nv else 0.0
+        )
+        # Keep the residual strictly positive so the log fit is defined; a
+        # measured CB rung at or below the NVFP4 floor means the floor is not
+        # the asymptote for this Linear, so drop it rather than fit through it.
+        resid = [(k, d - floor) for k, d in anchors if d - floor > 0.0]
+        if not resid:
+            floor = 0.0
+            resid = [(k, d) for k, d in anchors if d > 0.0]
+        if not resid:
+            n_skipped_no_anchor += 1
+            continue
+        if len(resid) >= 2:
+            n = float(len(resid))
+            sx = sum(k for k, _ in resid)
+            sy = sum(math.log(r) for _, r in resid)
+            sxx = sum(k * k for k, _ in resid)
+            sxy = sum(k * math.log(r) for k, r in resid)
+            den = n * sxx - sx * sx
+            slope = (n * sxy - sx * sy) / den if den else 0.0
+            # A fitted slope must still be a DECAY; a non-decaying fit is noise
+            # (or a rung whose codebook degenerated), so fall back to theory.
+            beta = -slope / math.log(2.0)
+            if not (beta > 0.0):
+                beta = _CB_RUNG_THEORETICAL_BETA
+                intercept = None
+            else:
+                intercept = (sy - slope * sx) / n
+        else:
+            beta = _CB_RUNG_THEORETICAL_BETA
+            intercept = None
+        if intercept is None:
+            k0, r0 = resid[0]
+            log_a = math.log(r0) + beta * math.log(2.0) * k0
+        else:
+            log_a = intercept
+        added = {}
+        for k in want:
+            fmt = f"NVFP4_CB_K{k}"
+            if fmt in row or any(a in row for a in fr.aliases_for(fmt)):
+                continue
+            est = floor + math.exp(log_a - beta * math.log(2.0) * k)
+            row[fmt] = {
+                "predicted_dloss": float(max(est, 0.0)),
+                "cost_source": "cb_rung_model",
+                "cb_rung_k": int(k),
+            }
+            added[fmt] = float(max(est, 0.0))
+            n_added += 1
+        if added:
+            per_name[name] = {
+                "anchors": {f"NVFP4_CB_K{k}": d for k, d in anchors},
+                "floor_dloss": float(floor),
+                "beta": float(beta),
+                "beta_source": "fitted" if intercept is not None else "theory",
+                "estimated": added,
+            }
+    return {
+        "schema": "prismaquant.allocator.cb_rung_cost_model.v1",
+        "model": "dloss(k) = floor + a * 2^(-beta*k); floor = measured NVFP4 "
+                 "dloss (the k->inf asymptote of a grid-valued codebook); "
+                 f"beta = {_CB_RUNG_THEORETICAL_BETA} from the high-resolution "
+                 "VQ law D ~ 2^(-2R), R = k/8 bits/weight, unless >=2 measured "
+                 "rungs allow a log-space fit",
+        "rungs": [int(k) for k in want],
+        "linears_with_estimates": len(per_name),
+        "rows_added": n_added,
+        "linears_without_cb_anchor": n_skipped_no_anchor,
+        "per_linear": per_name,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Language-redundancy weighting (second redundancy signal)
+# ---------------------------------------------------------------------------
+# The allocator's only redundancy signal today is the Fisher trace, which is
+# measured on ONE calibration mixture. A model whose capacity is partly
+# duplicated across languages carries redundancy that signal cannot see: the
+# EN-cold/ZH-warm probe measured 16.46% on one 35B model. That number is a
+# datum about that model, NOT a default — the term is inert until a per-model
+# probe supplies a report AND the scale gate is raised, so this is plumbing
+# with no policy in it.
+_LANGUAGE_REDUNDANCY_SCALED_FIELDS = (
+    "output_mse", "fisher_output_mse", "weight_mse",
+    "predicted_dloss", "predicted_dloss_stderr",
+)
+
+
+def apply_language_redundancy_weights(
+    costs: dict,
+    *,
+    report: dict,
+    scale: float,
+) -> dict:
+    """Scale each Linear's cost rows by ``1 - scale * redundancy``.
+
+    Every field the allocator's Δloss reader can consume is linear in the
+    quantization error, so scaling them all keeps the multiplier's meaning
+    independent of which cost source a given row happens to carry. scale=0
+    returns without touching ``costs``.
+    """
+    if scale == 0.0:
+        return {"scale": 0.0, "adjusted_entries": 0, "adjusted_linears": 0,
+                "clamped_to_zero": 0, "unmatched_report_names": 0,
+                "enabled": False}
+    table = report.get("redundancy")
+    if not isinstance(table, dict):
+        raise SystemExit(
+            "[alloc] --language-redundancy-report needs a 'redundancy' object "
+            "mapping Linear qname -> redundancy in [0,1]")
+    default = report.get("default")
+    n_entries = 0
+    n_linears = 0
+    n_clamped = 0
+    matched = set()
+    for name, row in costs.items():
+        r = table.get(name, table.get(strip_weight(name), default))
+        if r is None:
+            continue
+        matched.add(name)
+        r = min(max(float(r), 0.0), 1.0)
+        gain = 1.0 - float(scale) * r
+        if gain <= 0.0:
+            gain = 0.0
+            n_clamped += 1
+        if gain == 1.0:
+            continue
+        touched = False
+        for entry in row.values():
+            if not isinstance(entry, dict):
+                continue
+            for field in _LANGUAGE_REDUNDANCY_SCALED_FIELDS:
+                if field in entry:
+                    entry[field] = float(entry[field]) * gain
+                    n_entries += 1
+                    touched = True
+        if touched:
+            n_linears += 1
+    return {
+        "enabled": True,
+        "scale": float(scale),
+        "adjusted_entries": n_entries,
+        "adjusted_linears": n_linears,
+        "clamped_to_zero": n_clamped,
+        "unmatched_report_names": len(set(table) - matched),
+        "default_applied": default is not None,
+    }
 
 
 def _find_candidate_for_format(
@@ -1069,6 +1286,44 @@ def main():
                          "meta.model / --model-override) to size the "
                          "non-quantizable floor (lm_head/embed/norms). Unpin "
                          "lm_head (--allow-pinned lm_head) to lower the floor.")
+    ap.add_argument("--vram-budget-gib", type=float, default=None,
+                    help="Fit-the-CARD ship selection (the real ship "
+                         "selector). Same machinery as --target-disk-gb, but "
+                         "the weight budget is what is LEFT of the card after "
+                         "the KV reserve and the framework/activation "
+                         "reserves, so KV is a first-class variable of the "
+                         "allocation instead of a number read off afterwards. "
+                         "Requires --max-model-len; needs the source model "
+                         "path for the KV geometry and the non-quantizable "
+                         "floor. Mutually exclusive with --target-disk-gb.")
+    ap.add_argument("--target-concurrency", type=float, default=1.0,
+                    help="Concurrent --max-model-len sessions the KV reserve "
+                         "must hold (--vram-budget-gib mode). 1.0 = one full "
+                         "context.")
+    ap.add_argument("--max-model-len", type=int, default=None,
+                    help="Context length the KV reserve is sized for "
+                         "(--vram-budget-gib mode).")
+    ap.add_argument("--kv-dtype", default="fp8",
+                    choices=("fp8", "int8", "fp16", "bf16"),
+                    help="KV cache element dtype for the reserve arithmetic "
+                         "(--vram-budget-gib mode).")
+    ap.add_argument("--framework-overhead-gib", type=float, default=None,
+                    help="Non-weight, non-KV resident bytes to reserve "
+                         "(CUDA context, NCCL, torch allocator, sampler "
+                         "buffers) in --vram-budget-gib mode. REQUIRED and "
+                         "deliberately without a default: a borrowed number "
+                         "from a different serve config is how a published "
+                         "concurrency figure ends up ~3 GiB optimistic. Read "
+                         "'non-torch memory' from the target serve's own "
+                         "memory_profiling summary.")
+    ap.add_argument("--prefill-transient-gib", type=float, default=0.0,
+                    help="Peak prefill/apply-path transient to reserve on top "
+                         "of KV (--vram-budget-gib mode). Linear in the "
+                         "serve's --max-num-batched-tokens, which is NOT the "
+                         "2048 default on a large-memory card — pass the "
+                         "value the serve script actually pins. 0 = the "
+                         "profile-run peak is assumed already inside "
+                         "--framework-overhead-gib.")
     ap.add_argument("--formats", default="",
                     help="Comma-separated format names to consider; empty=all")
     ap.add_argument("--allow-pinned", default="",
@@ -1210,6 +1465,36 @@ def main():
                     help="Uniform format for MTP Linears. BF16 is the "
                          "production default until MTP speculative-decode "
                          "acceptance is validated for quantized MTP weights.")
+    ap.add_argument("--cb-rung-cost-model", action="store_true",
+                    help="Synthesize the MISSING graded-codebook rung cost "
+                         "rows from the ones the cost pass actually measured, "
+                         "so the DP can price the near-continuous CB bpp axis "
+                         "without rendering every stack at every rung (§5.7: "
+                         "the solve is sub-second, its inputs are 80-716 "
+                         "s/layer). Estimated rows are labelled "
+                         "cost_source='cb_rung_model' and are NOT a "
+                         "measurement — see estimate_cb_rung_costs.")
+    ap.add_argument("--cb-rung-cost-report", default=None,
+                    help="Optional JSON sidecar recording every synthesized "
+                         "CB rung row and the anchors it was fitted from. "
+                         "Defaults to cb_rung_cost_model.json beside "
+                         "--pareto-csv when --cb-rung-cost-model is set.")
+    ap.add_argument("--language-redundancy-report", default=None,
+                    help="Optional JSON carrying a SECOND redundancy signal "
+                         "per Linear ({'redundancy': {qname: r in [0,1]}}): "
+                         "how much of a Linear's capacity is duplicated "
+                         "across languages, measured by the per-model "
+                         "language probe. Plumbing only — inert until "
+                         "--language-redundancy-scale is raised above 0.")
+    ap.add_argument("--language-redundancy-scale", type=float, default=0.0,
+                    help="Gate on --language-redundancy-report: a Linear's "
+                         "predicted Δloss is multiplied by "
+                         "(1 - scale*redundancy). DEFAULT 0.0 = OFF and "
+                         "bit-identical to not passing the report at all. "
+                         "The 16.46%% EN-cold/ZH-warm figure measured on one "
+                         "35B model is NOT a default: the term stays off "
+                         "until the per-model probe measures that model's own "
+                         "redundancy.")
     ap.add_argument("--bit-attribution-json", default=None,
                     help="Optional path: write a read-only 'where did the "
                          "budget go' report bucketing the final body "
@@ -1222,7 +1507,10 @@ def main():
     args = ap.parse_args()
 
     if args.threads > 0:
-        import os
+        # NB: `os` is imported at module scope. A function-local `import os`
+        # here would make `os` a LOCAL name for the whole of main(), so the
+        # atomic layer_config write below would raise UnboundLocalError
+        # whenever --threads <= 0 (audit iteration 2, leftover (a)).
         os.environ["OMP_NUM_THREADS"] = str(args.threads)
         os.environ["MKL_NUM_THREADS"] = str(args.threads)
 
@@ -1344,12 +1632,80 @@ def main():
             flush=True,
         )
 
+    # Second redundancy signal. Runs BEFORE the CB rung model so synthesized
+    # rungs inherit the same weighting their anchors got.
+    language_redundancy_summary: dict | None = None
+    if args.language_redundancy_report:
+        with open(args.language_redundancy_report) as f:
+            language_redundancy_report = json.load(f)
+        language_redundancy_summary = apply_language_redundancy_weights(
+            costs,
+            report=language_redundancy_report,
+            scale=float(args.language_redundancy_scale),
+        )
+        if not language_redundancy_summary["enabled"]:
+            print(
+                "[alloc] --language-redundancy-report loaded but "
+                "--language-redundancy-scale=0 → term is OFF (allocation is "
+                "bit-identical to omitting the report). Raise the scale only "
+                "once this model's own language probe has measured it.",
+                flush=True,
+            )
+        else:
+            print(
+                "[alloc] language redundancy: "
+                f"report={args.language_redundancy_report} "
+                f"scale={language_redundancy_summary['scale']:.6g} "
+                f"linears={language_redundancy_summary['adjusted_linears']} "
+                f"entries={language_redundancy_summary['adjusted_entries']} "
+                f"unmatched={language_redundancy_summary['unmatched_report_names']}",
+                flush=True,
+            )
+    elif args.language_redundancy_scale:
+        raise SystemExit(
+            "[alloc] --language-redundancy-scale needs "
+            "--language-redundancy-report; there is no built-in redundancy "
+            "prior and none will be hardcoded.")
+
+    cb_rung_cost_summary: dict | None = None
+    if args.cb_rung_cost_model:
+        cb_rung_cost_summary = estimate_cb_rung_costs(costs, stats)
+        cb_report_path = (
+            Path(args.cb_rung_cost_report) if args.cb_rung_cost_report
+            else Path(args.pareto_csv).with_name("cb_rung_cost_model.json")
+        )
+        cb_report_path.parent.mkdir(parents=True, exist_ok=True)
+        cb_report_path.write_text(
+            json.dumps(cb_rung_cost_summary, indent=2, sort_keys=True) + "\n")
+        print(
+            "[alloc] CB rung cost model: "
+            f"{cb_rung_cost_summary['rows_added']} estimated rows over "
+            f"{cb_rung_cost_summary['linears_with_estimates']} Linears "
+            f"({cb_rung_cost_summary['linears_without_cb_anchor']} Linears had "
+            "no measured CB rung to anchor on and were left alone) → "
+            f"{cb_report_path}",
+            flush=True,
+        )
+
     if args.formats:
         fmt_names = [s.strip() for s in args.formats.split(",") if s.strip()]
     else:
         fmt_names = cost_data["formats"]
     specs = [fr.get_format(n) for n in fmt_names]
     specs_sorted = sorted(specs, key=lambda s: s.effective_bits)
+    if cb_rung_cost_summary and not any(s.family == "cb" for s in specs_sorted):
+        # The menu comes from the cost pickle's measured format list, which
+        # cannot contain a rung nobody rendered. Estimated rows are inert
+        # unless the rung is asked for by name.
+        print(
+            "[alloc] WARNING: --cb-rung-cost-model synthesized "
+            f"{cb_rung_cost_summary['rows_added']} rows but no CB rung is in "
+            "the format menu, so none of them can be chosen. Add them "
+            "explicitly, e.g. --formats "
+            f"{','.join(fmt_names)},"
+            f"{','.join(f'C{k}' for k in fr.NVFP4_CB_RUNGS)}",
+            flush=True,
+        )
 
     # Fused-coherence guard: a multi-format menu under DefaultProfile cannot
     # enforce architecture-specific fused-sibling coherence (e.g. Qwen3.x
@@ -1682,6 +2038,11 @@ def main():
         "probe": str(args.probe),
         "costs": str(args.costs),
         "propagated_sensitivity_costs": propagated_sensitivity_summary,
+        "language_redundancy": language_redundancy_summary,
+        "cb_rung_cost_model": (
+            {k: v for k, v in cb_rung_cost_summary.items() if k != "per_linear"}
+            if cb_rung_cost_summary else None
+        ),
         "pre_aggregation_candidate_availability": pre_aggregation_availability,
         "post_aggregation_candidate_availability": post_aggregation_availability,
         "fixed_format_assignment": {
@@ -1999,35 +2360,99 @@ def main():
     # intrinsic knee to find — see rd_curve diagnostic). This is a selector over
     # Pareto candidates with an exact, measurement-free byte objective, then a
     # bisection of the same sub-second DP between grid rungs for an exact fit.
-    if args.target_disk_gb is not None:
+    #
+    # --vram-budget-gib is the SAME selector against a different budget: the
+    # card minus the KV reserve minus the framework/activation reserves. Those
+    # are kept as separate emitted fields, never summed into one "weights_gib",
+    # because disk / resident / load-peak are three quantities that differ by
+    # GiB and get reported as one — which is how a load-time OOM presents as a
+    # plugin bug (audit A1, §5.4).
+    if args.vram_budget_gib is not None and args.target_disk_gb is not None:
+        raise SystemExit(
+            "[alloc] --vram-budget-gib and --target-disk-gb are two ways to "
+            "set the same budget; pass one.")
+    if args.vram_budget_gib is not None or args.target_disk_gb is not None:
         from . import footprint as _fp
         from .saturation_select import select_under_byte_budget
+        budget_flag = ("--vram-budget-gib" if args.vram_budget_gib is not None
+                       else "--target-disk-gb")
         if not probe_model_path:
             raise SystemExit(
-                "[alloc] --target-disk-gb needs the source model path (probe "
+                f"[alloc] {budget_flag} needs the source model path (probe "
                 "meta.model or --model-override) to size the non-quantizable "
                 "floor (lm_head/embed/norms).")
-        budget_bytes = float(args.target_disk_gb) * _fp.GB
+        vram_split = None
+        if args.vram_budget_gib is not None:
+            if args.max_model_len is None:
+                raise SystemExit(
+                    "[alloc] --vram-budget-gib needs --max-model-len: without "
+                    "a context length there is no KV reserve, and a weight "
+                    "budget that ignores KV is just --target-disk-gb.")
+            if args.framework_overhead_gib is None:
+                raise SystemExit(
+                    "[alloc] --vram-budget-gib needs --framework-overhead-gib. "
+                    "It has no default on purpose — borrowing the number from "
+                    "another serve config is exactly how a published "
+                    "concurrency figure ends up GiB-optimistic. Read "
+                    "'non-torch memory' from the target serve's own "
+                    "memory_profiling summary.")
+            vram_split = _fp.vram_weight_budget(
+                float(args.vram_budget_gib) * _fp.GIB,
+                kv_bytes_per_token=_fp.kv_bytes_per_token(
+                    _fp.read_model_config(probe_model_path),
+                    kv_dtype=args.kv_dtype),
+                max_model_len=int(args.max_model_len),
+                concurrency=float(args.target_concurrency),
+                framework_bytes=float(args.framework_overhead_gib) * _fp.GIB,
+                activation_bytes=float(args.prefill_transient_gib) * _fp.GIB,
+            )
+            if vram_split["weights_bytes"] <= 0.0:
+                raise SystemExit(
+                    "[alloc] --vram-budget-gib="
+                    f"{args.vram_budget_gib:.2f}GiB leaves nothing for weights: "
+                    f"KV {vram_split['kv_bytes'] / _fp.GIB:.3f} + framework "
+                    f"{vram_split['framework_bytes'] / _fp.GIB:.3f} + prefill "
+                    f"{vram_split['activation_bytes'] / _fp.GIB:.3f} GiB "
+                    "already exceed the card. Lower --target-concurrency / "
+                    "--max-model-len, or raise the budget.")
+            budget_bytes = vram_split["weights_bytes"]
+            print(
+                f"[alloc] vram-budget: card={args.vram_budget_gib:.2f}GiB "
+                f"− KV {vram_split['kv_bytes'] / _fp.GIB:.3f} "
+                f"({args.target_concurrency:g}×{args.max_model_len} tokens @ "
+                f"{vram_split['kv_bytes_per_token']} B/token {args.kv_dtype}) "
+                f"− framework {vram_split['framework_bytes'] / _fp.GIB:.3f} "
+                f"− prefill {vram_split['activation_bytes'] / _fp.GIB:.3f} "
+                f"= {budget_bytes / _fp.GIB:.3f}GiB for weights",
+                flush=True,
+            )
+        else:
+            budget_bytes = float(args.target_disk_gb) * _fp.GB
         src_total, src_by_dtype = _fp.source_checkpoint_bytes(probe_model_path)
         regime = _fp.source_regime(src_by_dtype)  # robust bf16/fp8 (not by mass)
+
+        # One byte model, and it is the one validated to 0.00% against a real
+        # exported model.safetensors.index.json total_size. The inline version
+        # this replaced summed memory_bytes_for_shape only, so it was light by
+        # `nvfp4_global_sidecar_bytes` — 8 B per emitted NVFP4 2-D Linear, and
+        # 8·E·P for a packed 3-D expert tensor, which is where that gets big.
+        byte_model_stats = {**accounting_stats, **fixed_stats, **stats}
 
         def _artifact_for_target(t: float):
             assign_t, ach_t, tot_t, _mut = _solve_for_target(t)
             if assign_t is None:
                 return None
             expanded_t = _expand_assignment_for_seed_json(assign_t)
-            body_aux = _assignment_bits_total(expanded_t) / 8.0
-            reenc_src = 0
-            for n in expanded_t:
-                e = _stats_entry_for_assignment_name(n)
-                if isinstance(e, dict):
-                    reenc_src += _fp.reencoded_source_bytes_for_shape(
-                        _shape_from_stats(e), regime)
-            floor = float(src_total) - reenc_src
+            acct = _fp.assignment_artifact_bytes(
+                expanded_t, byte_model_stats,
+                source_total_bytes=src_total, regime=regime)
             return {
                 "target_bits": float(t), "achieved_bits": float(ach_t),
                 "bpp": float(ach_t), "dloss": float(tot_t),
-                "disk_bytes": floor + body_aux, "floor_bytes": floor,
+                "disk_bytes": float(acct["artifact_bytes"]),
+                "floor_bytes": float(acct["floor_bytes"]),
+                "body_bytes": float(acct["body_quant_bytes"]),
+                "n_missing_stats": int(acct["n_missing_stats"]),
             }
 
         grid = []
@@ -2042,8 +2467,10 @@ def main():
         rd = knee_summary.get("rd_curve") if isinstance(knee_summary, dict) else None
         selection = {
             "schema": "prismaquant.allocator.byte_budget_selection.v1",
-            "mode": "byte-budget",
-            "target_disk_gb": float(args.target_disk_gb),
+            "mode": "vram-budget" if vram_split else "byte-budget",
+            "target_disk_gb": (float(args.target_disk_gb)
+                               if args.target_disk_gb is not None else None),
+            "vram_budget": vram_split,
             "budget_bytes": budget_bytes,
             "source_total_bytes": float(src_total),
             "source_regime": regime,
@@ -2068,9 +2495,12 @@ def main():
             selection["cheapest_artifact_gb"] = cheapest_gb
             sel_path.write_text(json.dumps(selection, indent=2, sort_keys=True) + "\n")
             raise SystemExit(
-                f"[alloc] --target-disk-gb={args.target_disk_gb:.3f} is below the "
-                f"floor: the cheapest allocation is {cheapest_gb:.3f}GB. Raise the "
-                f"budget, unpin lm_head (--allow-pinned lm_head), or widen the "
+                f"[alloc] {budget_flag} leaves {budget_bytes / _fp.GB:.3f}GB for "
+                f"weights, below the floor: the cheapest allocation is "
+                f"{cheapest_gb:.3f}GB. Raise the budget"
+                + (", lower --target-concurrency / --max-model-len" if vram_split
+                   else "")
+                + ", unpin lm_head (--allow-pinned lm_head), or widen the "
                 f"format menu. Selection written to {sel_path}.")
 
         # Pick the largest-footprint allocation that fits, by RATCHETING the
@@ -2115,9 +2545,33 @@ def main():
             "headroom_gb": (budget_bytes - chosen_info["disk_bytes"]) / _fp.GB,
             "grid_pick_target_bits": float(grid_pick["target_bits"]),
         })
+        if vram_split:
+            # Three separate fields, never one. `resident_gib == disk_gib` is
+            # this exporter's property (see footprint.vram_weight_budget), so
+            # it is emitted as an assumption that can be checked against the
+            # serve log, not folded into the number.
+            headroom = budget_bytes - chosen_info["disk_bytes"]
+            selection.update({
+                "disk_gib": chosen_info["disk_bytes"] / _fp.GIB,
+                "resident_gib": chosen_info["disk_bytes"] / _fp.GIB,
+                "resident_equals_disk": vram_split["resident_equals_disk"],
+                "kv_reserve_gib": vram_split["kv_bytes"] / _fp.GIB,
+                "framework_gib": vram_split["framework_bytes"] / _fp.GIB,
+                "prefill_transient_gib": vram_split["activation_bytes"] / _fp.GIB,
+                "headroom_gib": headroom / _fp.GIB,
+                # What the unspent card space would buy if handed to KV.
+                "headroom_kv_tokens": _fp.kv_tokens_for_headroom(
+                    headroom, vram_split["kv_bytes_per_token"]),
+                "achieved_concurrency": (
+                    (vram_split["kv_bytes"] + headroom)
+                    / max(vram_split["kv_bytes_per_token"]
+                          * vram_split["max_model_len"], 1)
+                ),
+            })
         sel_path.write_text(json.dumps(selection, indent=2, sort_keys=True) + "\n")
         print(
-            f"[alloc] byte-budget: card={args.target_disk_gb:.2f}GB ({regime} src) "
+            f"[alloc] {selection['mode']}: budget="
+            f"{budget_bytes / _fp.GB:.2f}GB ({regime} src) "
             f"-> ship {chosen_info['achieved_bits']:.3f} bpp "
             f"({chosen_info['disk_bytes'] / _fp.GB:.3f}GB: floor "
             f"{chosen_info['floor_bytes'] / _fp.GB:.3f} + body "
@@ -2126,6 +2580,9 @@ def main():
             + ("  [card has slack beyond near-lossless; shipping all-"
                + max(specs_sorted, key=lambda s: s.weight_bits).name + "]"
                if has_slack else "")
+            + (f"  [+{selection['headroom_kv_tokens']:,.0f} spare KV tokens = "
+               f"{selection['achieved_concurrency']:.2f}x "
+               f"{args.max_model_len} ctx]" if vram_split else "")
             + f" -> {sel_path}",
             flush=True,
         )
@@ -2286,8 +2743,28 @@ def main():
 
     out = Path(args.layer_config)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w") as f:
-        json.dump(layer_cfg, f, indent=2)
+    # ATOMIC write (audit iteration 2, leftover (a)). The resume path — and
+    # `24-vLLM/work/hy3-295b/11_s1s2_stop_before_alloc.sh`, which SIGINTs the
+    # pipeline right around here — treats the mere EXISTENCE of this file as
+    # "the allocator already ran". A plain open()+dump() leaves a truncated or
+    # empty file behind if the process dies mid-write, and the next resume
+    # silently proceeds on a partial layer_config. tempfile in the SAME
+    # directory (so os.replace stays on one filesystem) + os.replace, which is
+    # atomic on both POSIX and Windows.
+    _tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                "w", dir=str(out.parent), prefix=out.name + ".",
+                suffix=".tmp", delete=False, newline="\n") as f:
+            _tmp = f.name
+            json.dump(layer_cfg, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(_tmp, out)
+        _tmp = None
+    finally:
+        if _tmp is not None and os.path.exists(_tmp):
+            os.unlink(_tmp)
 
     counts = defaultdict(int)
     for fmt in assignment_expanded.values():
