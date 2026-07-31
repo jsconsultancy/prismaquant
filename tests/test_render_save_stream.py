@@ -242,6 +242,26 @@ def test_export_expected_keys_exempt_uncached_visual(monkeypatch):
         "model.layers.0.self_attn.q_proj": "NVFP4",
         "model.layers.1.input_layernorm": "BF16",
     }
+
+    # Default (_ALLOW_PACKED_EXPERT_RTN off): the visual entry is exempt, but a
+    # packed-expert stack with no cache render is NOT — that is the
+    # RTN-by-omission guard closed in 9971c3e ("render packed-MoE experts
+    # through the shared GPTQ path"). Exempting it here unconditionally would
+    # let ~91% of an MoE's params ship RTN-rendered while the allocator priced
+    # GPTQ bytes, with nothing failing.
+    monkeypatch.setattr(enc, "_ALLOW_PACKED_EXPERT_RTN", False)
+    keys, missing = enc._production_cache_expected_keys(assignment)
+    assert keys == []
+    assert missing == [
+        ("model.layers.0.mlp.experts.gate_up_proj", "NVFP4"),
+        ("model.layers.0.self_attn.q_proj", "NVFP4"),
+    ], missing
+
+    # With the opt-in set (PRISMAQUANT_ALLOW_PACKED_EXPERT_RTN=1) the packed
+    # expert becomes exempt and only the probe-covered dense gap remains.
+    # Asserting BOTH sides is what makes this a test of the gate rather than a
+    # test of whichever default happened to be compiled in.
+    monkeypatch.setattr(enc, "_ALLOW_PACKED_EXPERT_RTN", True)
     keys, missing = enc._production_cache_expected_keys(assignment)
     assert keys == []
     assert missing == [("model.layers.0.self_attn.q_proj", "NVFP4")], missing

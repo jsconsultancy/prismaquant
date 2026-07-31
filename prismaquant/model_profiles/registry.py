@@ -55,7 +55,6 @@ _REGISTERED: list[type[ModelProfile]] = [
     NemotronHProfile,
     MiniMaxM2Profile,
     DeepseekV4Profile,
-    HyV3Profile,
 ]
 
 
@@ -66,6 +65,32 @@ def register_profile(cls: type[ModelProfile]) -> None:
     built-in profiles to override them."""
     if cls not in _REGISTERED:
         _REGISTERED.insert(0, cls)
+
+
+def _refuse_dead_vendored_override(model_type: str) -> None:
+    """Fail if this model_type's vendored-modeling override is known dead.
+
+    `register_vendored_modeling()` is called inside a `try/except: pass` below,
+    because a vendoring failure must not break profile *detection*. But the
+    failure mode that swallow hides is not an exception — it is a registration
+    that silently no-ops (issue #19), after which the load succeeds against
+    UPSTREAM modelling code and nothing ever raises. `prismaquant.vendored`
+    verifies its own overrides and records the dead ones, so consult that
+    rather than trusting the absence of an exception: running a probe on the
+    wrong modelling path is exactly the silent-wrong-answer this project
+    refuses to ship.
+    """
+    try:
+        from prismaquant.vendored import OVERRIDE_ERRORS
+    except Exception:  # noqa: BLE001 - vendored package absent entirely
+        return
+    detail = OVERRIDE_ERRORS.get(str(model_type))
+    if detail:
+        raise RuntimeError(
+            f"vendored modelling override for model_type={model_type!r} did "
+            f"not take effect, so a load here would silently run UPSTREAM "
+            f"modelling code instead of the vendored copy:\n{detail}"
+        )
 
 
 def detect_profile(model_path: str) -> ModelProfile:
@@ -173,6 +198,14 @@ def _resolve(model_type: str, archs: list[str], cfg=None) -> ModelProfile:
                     inst.bind_config(cfg)
                 except Exception:
                     pass
+                # Upstream #19: the `except: pass` above protects DETECTION
+                # from a vendoring failure, but the failure it actually hides
+                # is a registration that silently no-ops, after which the load
+                # succeeds against the WRONG modelling code and nothing ever
+                # raises. `prismaquant.vendored` records those in
+                # OVERRIDE_ERRORS; refuse to hand back a profile whose
+                # vendored path is known dead.
+                _refuse_dead_vendored_override(model_type)
                 return inst
         except Exception:
             continue

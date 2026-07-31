@@ -230,3 +230,23 @@ done
 | `LLAMA_CPP_DIR` | `/home/rob/dq-runs/llama.cpp` | source of `convert_hf_to_gguf.py` for the skeleton |
 | `GGUF_SKELETON` | `WORK_DIR/artifacts/skeleton.gguf` | bf16 skeleton path (built if missing) |
 | `GGUF_TOKEN_EMBEDDING_FORMAT` / `GGUF_OUTPUT_FORMAT` | keep skeleton precision | quantize `token_embd` / `output` (llama.cpp presets use Q2_K / Q6_K) |
+
+## Fork-added flags (`moe-2of4`)
+
+Flags introduced on this fork and not present upstream. Listed here because
+`tests/test_docs_staleness.py::test_runtime_flags_doc_covers_live_prismaquant_flags`
+scans every `prismaquant/**/*.py` for `PRISMAQUANT_*` and fails on any name this
+document does not mention — the canary that caught all ten of these.
+
+| env var | default | what it does |
+|---|---|---|
+| `PRISMAQUANT_CALIB_WINDOW_ANCHOR` | `random` | `head` anchors each calibration window at the start of its row instead of a random offset. Keyhole fix (2026-07-03): a random start slices through the curated system + `<tools>` block, so the probe never sees the tokens the rows were built to exercise. Default is byte-identical to history (`sensitivity_probe.py:2084`). |
+| `PRISMAQUANT_CALIB_PAD_SHORT` | `0` | `1` right-pads a row shorter than `seqlen` (and at least `seqlen // 2`) with EOS instead of letting the hard `< seqlen` skip drop it into cross-row packing. Same keyhole fix; default preserves historical behaviour (`sensitivity_probe.py:2085`). |
+| `PRISMAQUANT_CAPTURE_ROUTER_FREQ` | unset | Set to an output `.json` path to capture per-`(layer, expert)` router-selection counts during the TRUE phase-1 sequential forward (cold-expert 2:4 experiment). Hooks each layer's router by class name and bincounts the selected-expert ids. Additive: the streaming probe otherwise never populates router counts (`incremental_probe.py:1280`). |
+| `PRISMAQUANT_EXPERT_COST_SAMPLE` | `0` (all experts) | Sample `S` of `E` experts when estimating a packed-expert stack's quantization **cost**. The allocator prices the whole stack as one unit (mean over experts), so sampling estimates that mean at `E/S` less quantize work — the IQ exhaustive grid on 3.5 G-element stacks is ~25 min/layer at full `E`. **Export always quantizes every expert exactly; this only affects the DP's cost estimates** (`measure_quant_cost.py:965`). |
+| `PRISMAQUANT_GGUF_EXPERT_COST_SAMPLE` | `0` | Legacy name, read as the fallback when `PRISMAQUANT_EXPERT_COST_SAMPLE` is unset. Same semantics; the flag was generalised from the GGUF lane to be family-agnostic after a compressed-tensors cost run swap-killed a UMA box at layer 1 (2026-07-11). |
+| `PRISMAQUANT_IQ_COMPILE_SWEEP` | `1` | `0` / `false` / `no` forces the eager IQ k-quant grid sweep instead of the `torch.compile`d one. Escape hatch for Inductor problems; the two are numerically equivalent (`gguf_iq_formats.py:180`). |
+| `PRISMAQUANT_MOE_2OF4_FLIP_JSON` | unset | Path to the cold-expert NVFP4 2:4 flip overlay. Loaded lazily and cached; **both** the export loop and the config builder consult it, so the overlay never has to be threaded through the ~900-line streaming export signature. Empty dict when unset (`export_native_compressed.py:1017`). |
+| `PRISMAQUANT_TARGET_PROFILE` | unset | Audit export legality under the SAME serving profile the allocator solved with. Without it, a profile whose spec default differs (`hy_v3` defaults to `gguf`) coerces every format the default profile does not serve — measured 2026-07-11: **226 dense FP8 Linears silently rewritten to BF16** on the Hy3 compressed-tensors export (`export_native_compressed.py:1392`). |
+| `PRISMAQUANT_EXPORT_INLINE_EXPERT_GPTQ` | `0` | `1` renders packed-MoE experts through GPTQ inline during export, passing a transient per-layer cache from `fill_packed_expert_cache_entries`, so no whole-model dequant cache (588 GB on Hy3-295B) has to be materialized to disk first. Only active when no production cache is supplied (`export_native_compressed.py:1796-1797`, `:1851`). |
+| `PRISMAQUANT_SKIP_MEMORY_PREFLIGHT` | unset | Bypasses the full-model-load RAM guard (`memory_preflight.py:63`), which refuses a load whose estimated peak — disk weights plus `LOAD_OVERHEAD_FRACTION = 0.12` plus 8 GiB flat — exceeds `MemAvailable`. Calibrated against a real 35B failure: ~75 GB of nominal weights OOM-killed a host that began the load with ~100 GB available. Also honoured by `streaming_teacher_kl.py:375`. |

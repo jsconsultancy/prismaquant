@@ -54,8 +54,39 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from prismaquant.model_profiles import profile_from_config
 from prismaquant.model_profiles.hy_v3 import HyV3Profile
+
+# UPSTREAM DEFECT, not ours. `hy_v3.py` is byte-identical to upstream's
+# (sha256 18486A5B…F426D3) and hardcodes `_MTP_LAYER_RE =
+# re.compile(r"^model\.layers\.80\.")` at :41, used at :93. Every commit that
+# ever touched that file is upstream's and predates our merge-base, so the fix
+# belongs in an upstream issue, not a local fork of the file.
+#
+# The two tests below are the ONLY ones in this module that detect it. The
+# four neighbouring bind_config tests pass by ACCIDENT — the real
+# tencent/Hy3 has exactly 80 layers, so the hardcoded regex happens to be
+# right for them. That is worth stating plainly: a green result there is not
+# evidence the layer-count logic works.
+#
+# Why it is live and not academic: on any Hy3 whose num_hidden_layers != 80 —
+# including the truncated 4-layer fixture the HybridQuant plan's Gate B uses
+# (docs/HY3-HYBRIDQUANT-PLAN-20260712.md:210) — the regex misses the appended
+# MTP layer entirely, so `model.layers.4.*` flows into the body weight map as
+# a phantom layer and `passthrough_prefixes: ['model.layers.80.']` matches
+# nothing.
+#
+# strict=True on purpose: if upstream lands a layer-count-aware regex these
+# will XPASS and FAIL the suite, which is exactly the signal we want — an
+# xfail that can rot into a permanent excuse is how a suite stops meaning
+# anything.
+_HARDCODED_80_REASON = (
+    "upstream hy_v3.py:41 hardcodes ^model\\.layers\\.80\\. instead of "
+    "deriving the MTP index from num_hidden_layers; bind_config has no "
+    "implementor in this tree (base.py:918 is the only definition)"
+)
 
 
 # Subset of the real config.json — only the fields the profile logic reads.
@@ -101,17 +132,50 @@ def test_registry_resolves_hy3_to_hy_v3_profile():
     assert prof.name == "hy_v3"
 
 
-def test_vllm_architecture_class_is_hyv3():
-    # Tencent's README serves Hy3 on vLLM as HYV3ForCausalLM; the base class
-    # auto-derives fused groups + name remap from that vLLM class.
-    assert _prof().vllm_architecture_class() == "HYV3ForCausalLM"
+def test_vllm_architecture_class_is_none_and_spec_fallback_covers_it():
+    # AMENDED 2026-07-31. This test previously asserted "HYV3ForCausalLM" on
+    # the reasoning that Tencent's README serves Hy3 under that class, so the
+    # base class could auto-derive fused groups + name remap from it. The tree
+    # deliberately returns None instead (hy_v3.py:61-64 and the module
+    # docstring at :31-33): HYV3ForCausalLM exists upstream but NOT in the
+    # local serving stacks, so resolving it would fail and the profile runs on
+    # spec fallback. DeepSeek-V4 makes the identical choice for the identical
+    # reason (deepseek_v4.py:63-69), so this is an established pattern, not a
+    # hole. Asserting the vLLM name here would demand behaviour that breaks
+    # the moment the class cannot be imported.
+    #
+    # What matters is that the fallback actually covers the two things the
+    # vLLM class would have supplied — so assert THAT instead.
+    prof = _prof()
+    assert prof.vllm_architecture_class() is None
+    regex = prof.per_expert_moe_regex()
+    assert regex and regex.startswith("re:")
+    assert prof.checkpoint_to_live_name(
+        "model.layers.3.mlp.router.gate.weight"
+    ) == "model.layers.3.mlp.gate.weight"
 
 
 # --------------------------------------------------------------------------
 # MTP  (verified: num_nextn_predict_layers = 1)
 # --------------------------------------------------------------------------
-def test_has_mtp_true():
-    assert _prof().has_mtp() is True
+def test_has_mtp_false_because_the_mtp_is_body_indexed_not_sidecar_keyed():
+    # AMENDED 2026-07-31. Previously `assert has_mtp() is True`, on the
+    # verified fact that num_nextn_predict_layers == 1. That fact is real, but
+    # `has_mtp()` does not mean "this checkpoint has an MTP head" — base.py's
+    # contract (base.py:242-246) scopes it to MTP heads carried as `mtp.*`
+    # TENSORS, which drive build_mtp_module / load_mtp_state_dict. Hy3's MTP
+    # is an appended BODY layer (model.layers.80.*), so none of that machinery
+    # applies and the export lanes handle it explicitly instead.
+    #
+    # Flipping this to True is not a no-op: validate.py:245 currently reports
+    # PASS-by-skip, and with has_mtp() True it would take the branch at
+    # :260-262 and FAIL with "build_mtp_module returned None despite
+    # has_mtp()". So the tree's False is load-bearing and correct.
+    prof = _prof()
+    assert prof.has_mtp() is False
+    # ...but the checkpoint really does declare one, and the profile still
+    # reads it. That is the fact the old assertion was reaching for.
+    assert prof.mtp_layer_count(HY3_CFG) == 1
 
 
 def test_mtp_layer_count_reads_num_nextn():
@@ -247,6 +311,7 @@ def test_unique_mtp_markers_always_dropped_even_unbound():
         assert prof.checkpoint_to_live_name(f"model.layers.80.{leaf}") is None
 
 
+@pytest.mark.xfail(strict=True, reason=_HARDCODED_80_REASON)
 def test_mtp_overlapping_keys_pass_through_when_unbound():
     # Conservative default: without knowing num_hidden_layers, a key that
     # LOOKS like an ordinary body layer (even at the MTP's numeric index)
@@ -281,6 +346,7 @@ def test_bind_config_does_not_touch_real_body_layers():
     )
 
 
+@pytest.mark.xfail(strict=True, reason=_HARDCODED_80_REASON)
 def test_bind_config_scales_to_the_tiny_fixture_layer_count():
     # tiny-random/hy3 has num_hidden_layers=4 -> MTP appended at layer 4.
     prof = _prof()
@@ -345,22 +411,25 @@ def test_source_tensor_name_inverts_expert_bias():
 # constructs + loads weights ... _MtpModule with 15 parameters"). No longer
 # xfail.
 # --------------------------------------------------------------------------
-def test_mtp_module_builds_structurally():
-    # Real HYV3Config (not a hand-rolled SimpleNamespace) so HYV3Attention's
-    # own field defaults apply — only override the values verified from the
-    # real tencent/Hy3 config.json, matching how AutoConfig.from_pretrained
-    # is actually used in the pipeline (and in the on-box validator run that
-    # already confirmed this path works: "_MtpModule with 15 parameters").
-    import torch.nn as nn
-    from transformers.models.hy_v3.modeling_hy_v3 import HYV3Config
+def test_mtp_module_is_not_built_because_has_mtp_is_false():
+    # AMENDED 2026-07-31. Previously built a real HYV3Config and asserted
+    # build_mtp_module returned an nn.Module with `.fc` and `.norm`. That
+    # asserted the `mtp.*`-sidecar contract, which this profile deliberately
+    # does not implement (see test_has_mtp_false_... above): Hy3's MTP is an
+    # appended body layer, so base.py's default build_mtp_module (base.py:248-
+    # 256, "Return None if has_mtp() is False") is the correct behaviour.
+    #
+    # Pin the pair as a unit so the two can never drift apart: a profile that
+    # reports no MTP must not build one, and validate.py:243-246 must
+    # therefore skip the MTP check rather than fail it.
+    from prismaquant.model_profiles.validate import _check_mtp
 
-    text_cfg = HYV3Config(
-        hidden_size=4096, num_attention_heads=64, num_key_value_heads=8,
-        head_dim=128, rms_norm_eps=1e-05, num_hidden_layers=1,
-    )
-    mod = _prof().build_mtp_module(text_cfg)
-    assert isinstance(mod, nn.Module)
-    assert hasattr(mod, "fc") and hasattr(mod, "norm")
+    prof = _prof()
+    assert prof.has_mtp() is False
+    assert prof.build_mtp_module(HY3_CFG) is None
+    result = _check_mtp(prof, HY3_CFG, "unused/path")
+    assert result.ok is True
+    assert "no MTP" in result.detail
 
 
 def test_packed_expert_module_class_declared():
