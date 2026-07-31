@@ -1,0 +1,79 @@
+From a9e601770a2d2c9e5783a7e4658747b3d8e00945 Mon Sep 17 00:00:00 2001
+From: ArenaBench <noreply@local>
+Date: Sat, 1 Aug 2026 01:09:41 +0800
+Subject: [PATCH] plugin: install stacked-CB expert wrap for DeepSeek-V4
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+DSv4 is a 43-layer 256-expert top-6 MoE whose experts load top-level via
+get_expert_mapping — the exact shape this wrap exists for.
+
+Two build-specific details, both load-bearing and both verified against
+vllm-dspark-runtime:dspark-nvfp4-stage-c:
+
+ 1. The package sits at vllm.models.deepseek_v4, not under
+    model_executor.models where every other arch lives.
+ 2. Its __init__ only re-exports from the hardware submodule, so the classes
+    carry __module__ == "...nvidia.model". Registering the package path would
+    no-op against the __module__ guard in _install_on_module_classes; the leaf
+    modules must be named.
+
+Also adds "DSpark" to _TOPLEVEL_CLASS_SUFFIXES: DeepSeekV4DSpark matches none
+of the four existing suffixes, so the drafter would have loaded unwrapped.
+
+Verified in-container: all three leaf paths resolve and the wrap installs on
+DeepseekV4ForCausalLM, DeepSeekV4MTP, DeepSeekV4DSpark.
+---
+ gridbook/plugin.py | 28 +++++++++++++++++++++++-----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/gridbook/plugin.py b/gridbook/plugin.py
+index e9212b5..e9e6ede 100644
+--- a/gridbook/plugin.py
++++ b/gridbook/plugin.py
+@@ -32,7 +32,11 @@ from .moe_toplevel_loader import install_toplevel_cb_expert_loader
+ 
+ 
+ _TOPLEVEL_CLASS_SUFFIXES = ("ForCausalLM", "ForCausalLMBase",
+-                            "ForConditionalGeneration", "MTP")
++                            "ForConditionalGeneration", "MTP",
++                            # DeepSeek-V4 names its DSpark drafter class
++                            # DeepSeekV4DSpark — no other suffix matches it,
++                            # so without this the drafter loads unwrapped.
++                            "DSpark")
+ 
+ 
+ def _install_on_module_classes(module_path: str) -> None:
+@@ -111,10 +115,24 @@ _CB_TOPLEVEL_MODULE_PATHS: tuple[str, ...] = (
+     # reaches the instance-level CB hook, so the top-level wrap is the fix.
+     "vllm.model_executor.models.qwen3_5",
+     "vllm.model_executor.models.qwen3_5_mtp",
+-    # DSv4-class: an entry the moment its vLLM module path exists in the target
+-    # build — check ``vllm.model_executor.models.deepseek_v4`` (the class is
+-    # top-level-expert-mapping like Hy3) and uncomment:
+-    # "vllm.model_executor.models.deepseek_v4",
++    # DeepSeek-V4 (Flash / Flash-Base) — 43-layer, 256-expert top-6 MoE whose
++    # experts are mapped top-level via ``get_expert_mapping``, exactly the shape
++    # this wrap exists for.
++    #
++    # Two build-specific details, both load-bearing:
++    #  1. The DSv4 package lives at ``vllm.models.deepseek_v4`` in this build —
++    #     NOT under ``model_executor.models`` where every other arch sits.
++    #  2. Its ``__init__`` only RE-EXPORTS from the hardware-specific submodule,
++    #     so the classes carry ``__module__ == "...nvidia.model"``. Registering
++    #     the package path would silently no-op against the ``__module__`` guard
++    #     in ``_install_on_module_classes``; the leaf modules must be named.
++    # The amd.* paths are harmless no-ops on an NVIDIA build and vice versa.
++    "vllm.models.deepseek_v4.nvidia.model",
++    "vllm.models.deepseek_v4.nvidia.mtp",
++    "vllm.models.deepseek_v4.nvidia.dspark",
++    "vllm.models.deepseek_v4.amd.model",
++    "vllm.models.deepseek_v4.amd.mtp",
++    "vllm.models.deepseek_v4.amd.dspark",
+ )
+ 
+ 
+-- 
+2.43.0
+
