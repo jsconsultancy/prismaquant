@@ -1,0 +1,17 @@
+--- /home/jason/run-pipeline.sh.bak-20260802	2026-08-02 02:05:08.000000000 +0800
++++ /home/jason/prismaquant-051/prismaquant/run-pipeline.sh	2026-08-02 22:24:18.818224497 +0800
+@@ -195,6 +195,14 @@
+   echo "[pipeline] ERROR: preflight refused this run (export lane not declared for the architecture, or serving-profile resolution failed)." >&2
+   exit 2
+ fi
++# The heredoc above intends exactly ONE line of stdout (the resolved profile),
++# but detect_profile() imports the vendored architecture config, and
++# transformers' docstring linter prints "[ERROR] `x` is part of ..." lines to
++# STDOUT at import time. Command substitution captures those too, so the
++# resolved value became lint-noise + name and never compared equal to a real
++# profile. Keep only the last line, which is the print() we asked for.
++TARGET_PROFILE_RESOLVED="${TARGET_PROFILE_RESOLVED##*$'
++'}"
+ echo "[pipeline] preflight: EXPORT_CONTAINER=${EXPORT_CONTAINER} lane OK; target profile resolves to ${TARGET_PROFILE_RESOLVED}${TARGET_PROFILE:+ (explicit TARGET_PROFILE=$TARGET_PROFILE)}"
+ 
+ # -----------------------------------------------------------------------

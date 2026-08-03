@@ -1,0 +1,4 @@
+#!/bin/bash
+# Upstream PrismaQuant v0.5.1 pipeline (probe -> cost -> AURA allocator -> export)
+# run INSIDE the serving image, which is where torch + CUDA live.
+docker run --rm --name pq-dsv4-auto --gpus all --ipc host --shm-size 8g   -v /home/jason/prismaquant-051:/pq   -v /home/jason/models/DeepSeek-V4-Flash-0731:/model:ro   -v /home/jason/dq-runs:/dq   -w /pq -e PYTHONPATH=/pq   -e MODEL_PATH=/model   -e WORK_DIR=/dq/dsv4-cb-auto   -e DATASET=/dq/calibration/diverse-v4.jsonl   -e FORMATS=NVFP4_CB_K13,NVFP4_CB_K14,NVFP4_CB_K15,NVFP4_CB_K16,NVFP4_CB_K17,NVFP4_CB_K18,FP8_DYNAMIC,BF16   -e EXPORT_CONTAINER=nvfp4_cb -e TARGET_PROFILE=nvfp4_cb -e PRODUCTION_CACHE=0 -e PRODUCTION_RECACHE=0 -e TARGET_BITS=2.28   -e PARETO_TARGETS=2.00,2.15,2.28,2.40,2.55   -e MTP_FORMAT=NVFP4_CB_K13   -e COST_MODE=aura   -e DEVICE=cuda -e EXPORT_DEVICE=cuda   -e CALIBRATION_MODALITY=text-only   --entrypoint bash dsv4-infer:local prismaquant/run-pipeline.sh
