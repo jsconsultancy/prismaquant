@@ -112,6 +112,28 @@ and **Jason reports upstream is now at 0.7**. Everything above was developed aga
 0.7 before doing anything with it — line numbers are certainly stale, and the profile-resolution
 block may have been restructured.
 
+## 2026-08-04 — checked against v0.8.0. Both fixes are STILL NEEDED, and re-applied.
+
+- **Fix 1 (stdout capture) is unfixed upstream.** `run-pipeline.sh:167` still uses the same bare
+  command substitution. Still worth upstreaming — see proposal A below.
+- **Fix 2 (lane declaration) is still a local divergence.** 0.8.0 leaves `supported_lanes` absent
+  and its own `_default_serving_profile_rationale` still calls DSv4's lane *"undecided"*. So this
+  remains a judgement call and **the served-forward-test + monotonicity gate stands**.
+- Both are re-applied to `dgx2:/home/jason/prismaquant-080` by the idempotent
+  `dgx2:/home/jason/patch080.py`, which also validates the JSON after editing and keeps
+  `*.bak-pre080fix` backups. Fix 2 is now a **minimal textual insert** rather than the ~300-line
+  `json.dump(indent=1)` reformat this directory's diff carries — as the note above asked for.
+
+**What 0.8.0 gives us for free: the DSv4 per-expert → packed-stack export bridge** (`1c748fd`),
+five seams, which upstream says had to close *"before a 92 GB export could run"*. Our export is
+91.93 GiB and v0.5.1 has none of it; the failure mode is a silent resolver miss that ends in a bare
+`KeyError` or an artifact whose expert half is served **unquantized**. The export stage therefore
+moves to 0.8.0 — the ~26 h cost table carries over (all plain dicts, identical CB payload schema).
+Details and the interlock that stops 0.5.1 before it runs the broken export are in
+`24-vLLM/docs/HANDOFF-20260803.md` §5c.
+
+**Proposal B below is still unimplemented upstream at 0.8.0**, and its 11 hours are still buyable.
+
 # The two changes worth proposing upstream
 
 ## A. Profile resolution captures import-time stdout (a real bug)
