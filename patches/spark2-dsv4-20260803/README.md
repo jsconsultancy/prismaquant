@@ -95,6 +95,14 @@ The cost table is **objective-agnostic** — stage [2/4] emits per-(layer, forma
 and stage [3/4] applies the objective in seconds. So one expensive table can be allocated from
 twice (byte-budget vs traffic-weighted) with no re-cost. See the bandwidth-aware allocation work.
 
+> **CORRECTED 2026-08-04 — the paragraph above is too strong, and it was tested.** `COST_MODE`
+> sets *two* things: `COST_RENDER` **and** `COST_OBJECTIVE` (`aura` → `cached-menu` +
+> `aura-adjoint`; `local` → `inline` + `weight-recon`). The render is baked into the measured
+> error, so changing `COST_MODE` invalidates the shards. Running `COST_MODE=local` against this
+> run's 26 h `aura` table did **not** reuse it — [2/4] restarted measuring from scratch.
+> A traffic-weighted objective must therefore be added as a new **objective inside the existing
+> render**, not selected through a different `COST_MODE`. Done that way the claim holds.
+
 ## Root-owned files
 
 The pipeline container runs as **root**, so `dq-runs/*/artifacts/` and the cost shards come out
