@@ -1,0 +1,470 @@
+{
+  "schema": "prismaquant.traffic_ab/1",
+  "comparability_key": {
+    "probe_sha": "16d91b6def8c1ced",
+    "cost_sha": "32ce18c135d72ccc",
+    "formats": "NVFP4,FP8_DYNAMIC,BF16",
+    "target_bits": 4.75,
+    "bit_precision": 0.0001,
+    "target_profile": "",
+    "extra_allocator_args": [],
+    "git_commit": "4fec47d"
+  },
+  "traffic_context": [
+    "{\"hardware\": \"GB10\", \"lane\": \"compressed_tensors\"}"
+  ],
+  "control_lambda_multiplier": 0.0,
+  "n_tensors": 401,
+  "arms": [
+    {
+      "lambda_multiplier": 0.0,
+      "lambda_abs": null,
+      "predicted_dloss": 345.51472121804983,
+      "achieved_bits": 4.749574208699222,
+      "dloss_vs_control": 1.0,
+      "matched_bpp_control_dloss": null,
+      "matched_bpp_control_bits": null,
+      "matched_bpp_control_seconds_per_token": null,
+      "seconds_vs_matched_bpp_control": null,
+      "dloss_vs_matched_bpp_control": null,
+      "predicted_bytes_per_token": 2407436288.0,
+      "predicted_seconds_per_token": 0.01526627385479989,
+      "n_changed_vs_control": 0,
+      "changed_by_role": {},
+      "role_histogram": {
+        "expert.down_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "expert.gate_up_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "in_proj_a": {
+          "n": 30,
+          "mean_bits": 16.0
+        },
+        "in_proj_b": {
+          "n": 30,
+          "mean_bits": 16.0
+        },
+        "in_proj_qkv": {
+          "n": 30,
+          "mean_bits": 12.8
+        },
+        "in_proj_z": {
+          "n": 30,
+          "mean_bits": 12.8
+        },
+        "k_proj": {
+          "n": 11,
+          "mean_bits": 12.3636
+        },
+        "o_proj": {
+          "n": 11,
+          "mean_bits": 5.0909
+        },
+        "out_proj": {
+          "n": 30,
+          "mean_bits": 4.1333
+        },
+        "q_proj": {
+          "n": 11,
+          "mean_bits": 12.3636
+        },
+        "shared_expert.down_proj": {
+          "n": 41,
+          "mean_bits": 5.9512
+        },
+        "shared_expert.gate_proj": {
+          "n": 41,
+          "mean_bits": 11.3171
+        },
+        "shared_expert.up_proj": {
+          "n": 41,
+          "mean_bits": 11.3171
+        },
+        "unknown": {
+          "n": 2,
+          "mean_bits": 16.0
+        },
+        "v_proj": {
+          "n": 11,
+          "mean_bits": 12.3636
+        }
+      },
+      "dir": "/home/jason/prismaquant-bandwidth/ab/traffic_ab_arms/lambda_0"
+    },
+    {
+      "lambda_multiplier": 0.3,
+      "lambda_abs": 1144779.7003490906,
+      "predicted_dloss": 1243.270558481597,
+      "achieved_bits": 4.690336401815475,
+      "dloss_vs_control": 3.5983,
+      "matched_bpp_control_dloss": 1239.961313424046,
+      "matched_bpp_control_bits": 4.689956684193599,
+      "matched_bpp_control_seconds_per_token": 0.013792666989533894,
+      "seconds_vs_matched_bpp_control": 0.9926,
+      "dloss_vs_matched_bpp_control": 1.0027,
+      "predicted_bytes_per_token": 2158479872.0,
+      "predicted_seconds_per_token": 0.013690128731389207,
+      "n_changed_vs_control": 67,
+      "changed_by_role": {
+        "in_proj_a": 10,
+        "in_proj_b": 10,
+        "in_proj_qkv": 8,
+        "in_proj_z": 8,
+        "k_proj": 1,
+        "out_proj": 1,
+        "q_proj": 1,
+        "shared_expert.down_proj": 7,
+        "shared_expert.gate_proj": 10,
+        "shared_expert.up_proj": 10,
+        "v_proj": 1
+      },
+      "role_histogram": {
+        "expert.down_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "expert.gate_up_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "in_proj_a": {
+          "n": 30,
+          "mean_bits": 13.3333
+        },
+        "in_proj_b": {
+          "n": 30,
+          "mean_bits": 13.3333
+        },
+        "in_proj_qkv": {
+          "n": 30,
+          "mean_bits": 10.6667
+        },
+        "in_proj_z": {
+          "n": 30,
+          "mean_bits": 10.6667
+        },
+        "k_proj": {
+          "n": 11,
+          "mean_bits": 11.6364
+        },
+        "o_proj": {
+          "n": 11,
+          "mean_bits": 5.0909
+        },
+        "out_proj": {
+          "n": 30,
+          "mean_bits": 4.0
+        },
+        "q_proj": {
+          "n": 11,
+          "mean_bits": 11.6364
+        },
+        "shared_expert.down_proj": {
+          "n": 41,
+          "mean_bits": 5.2683
+        },
+        "shared_expert.gate_proj": {
+          "n": 41,
+          "mean_bits": 9.3659
+        },
+        "shared_expert.up_proj": {
+          "n": 41,
+          "mean_bits": 9.3659
+        },
+        "unknown": {
+          "n": 2,
+          "mean_bits": 16.0
+        },
+        "v_proj": {
+          "n": 11,
+          "mean_bits": 11.6364
+        }
+      },
+      "dir": "/home/jason/prismaquant-bandwidth/ab/traffic_ab_arms/lambda_0.3"
+    },
+    {
+      "lambda_multiplier": 1.0,
+      "lambda_abs": 3815932.334496969,
+      "predicted_dloss": 5424.348348417566,
+      "achieved_bits": 4.60578937742437,
+      "dloss_vs_control": 15.6993,
+      "matched_bpp_control_dloss": 5196.174803256629,
+      "matched_bpp_control_bits": 4.606089688191371,
+      "matched_bpp_control_seconds_per_token": 0.011817011857234803,
+      "seconds_vs_matched_bpp_control": 0.9873,
+      "dloss_vs_matched_bpp_control": 1.0439,
+      "predicted_bytes_per_token": 1803157248.0,
+      "predicted_seconds_per_token": 0.011666651891533352,
+      "n_changed_vs_control": 143,
+      "changed_by_role": {
+        "in_proj_a": 15,
+        "in_proj_b": 15,
+        "in_proj_qkv": 22,
+        "in_proj_z": 22,
+        "k_proj": 5,
+        "out_proj": 1,
+        "q_proj": 5,
+        "shared_expert.down_proj": 15,
+        "shared_expert.gate_proj": 19,
+        "shared_expert.up_proj": 19,
+        "v_proj": 5
+      },
+      "role_histogram": {
+        "expert.down_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "expert.gate_up_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "in_proj_a": {
+          "n": 30,
+          "mean_bits": 12.0
+        },
+        "in_proj_b": {
+          "n": 30,
+          "mean_bits": 12.0
+        },
+        "in_proj_qkv": {
+          "n": 30,
+          "mean_bits": 7.6
+        },
+        "in_proj_z": {
+          "n": 30,
+          "mean_bits": 7.6
+        },
+        "k_proj": {
+          "n": 11,
+          "mean_bits": 9.4545
+        },
+        "o_proj": {
+          "n": 11,
+          "mean_bits": 5.0909
+        },
+        "out_proj": {
+          "n": 30,
+          "mean_bits": 4.0
+        },
+        "q_proj": {
+          "n": 11,
+          "mean_bits": 9.4545
+        },
+        "shared_expert.down_proj": {
+          "n": 41,
+          "mean_bits": 4.4878
+        },
+        "shared_expert.gate_proj": {
+          "n": 41,
+          "mean_bits": 7.9024
+        },
+        "shared_expert.up_proj": {
+          "n": 41,
+          "mean_bits": 7.9024
+        },
+        "unknown": {
+          "n": 2,
+          "mean_bits": 16.0
+        },
+        "v_proj": {
+          "n": 11,
+          "mean_bits": 9.4545
+        }
+      },
+      "dir": "/home/jason/prismaquant-bandwidth/ab/traffic_ab_arms/lambda_1"
+    },
+    {
+      "lambda_multiplier": 3.0,
+      "lambda_abs": 11447797.003490906,
+      "predicted_dloss": 10129.392038975737,
+      "achieved_bits": 4.562154932815119,
+      "dloss_vs_control": 29.3168,
+      "matched_bpp_control_dloss": 10142.24119499424,
+      "matched_bpp_control_bits": 4.562222101705952,
+      "matched_bpp_control_seconds_per_token": 0.010888702400266929,
+      "seconds_vs_matched_bpp_control": 0.9996,
+      "dloss_vs_matched_bpp_control": 0.9987,
+      "predicted_bytes_per_token": 1619776000.0,
+      "predicted_seconds_per_token": 0.01088479845753224,
+      "n_changed_vs_control": 222,
+      "changed_by_role": {
+        "in_proj_a": 20,
+        "in_proj_b": 20,
+        "in_proj_qkv": 30,
+        "in_proj_z": 30,
+        "k_proj": 10,
+        "out_proj": 1,
+        "q_proj": 10,
+        "shared_expert.down_proj": 17,
+        "shared_expert.gate_proj": 37,
+        "shared_expert.up_proj": 37,
+        "v_proj": 10
+      },
+      "role_histogram": {
+        "expert.down_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "expert.gate_up_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "in_proj_a": {
+          "n": 30,
+          "mean_bits": 10.4
+        },
+        "in_proj_b": {
+          "n": 30,
+          "mean_bits": 10.4
+        },
+        "in_proj_qkv": {
+          "n": 30,
+          "mean_bits": 6.4
+        },
+        "in_proj_z": {
+          "n": 30,
+          "mean_bits": 6.4
+        },
+        "k_proj": {
+          "n": 11,
+          "mean_bits": 6.9091
+        },
+        "o_proj": {
+          "n": 11,
+          "mean_bits": 5.0909
+        },
+        "out_proj": {
+          "n": 30,
+          "mean_bits": 4.0
+        },
+        "q_proj": {
+          "n": 11,
+          "mean_bits": 6.9091
+        },
+        "shared_expert.down_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "shared_expert.gate_proj": {
+          "n": 41,
+          "mean_bits": 6.1463
+        },
+        "shared_expert.up_proj": {
+          "n": 41,
+          "mean_bits": 6.1463
+        },
+        "unknown": {
+          "n": 2,
+          "mean_bits": 16.0
+        },
+        "v_proj": {
+          "n": 11,
+          "mean_bits": 6.9091
+        }
+      },
+      "dir": "/home/jason/prismaquant-bandwidth/ab/traffic_ab_arms/lambda_3"
+    },
+    {
+      "lambda_multiplier": 10.0,
+      "lambda_abs": 38159323.34496969,
+      "predicted_dloss": 18437.535574036378,
+      "achieved_bits": 4.536519531402284,
+      "dloss_vs_control": 53.3625,
+      "matched_bpp_control_dloss": 18525.43783658255,
+      "matched_bpp_control_bits": 4.536600402092024,
+      "matched_bpp_control_seconds_per_token": 0.010548741604457542,
+      "seconds_vs_matched_bpp_control": 0.9996,
+      "dloss_vs_matched_bpp_control": 0.9953,
+      "predicted_bytes_per_token": 1512038656.0,
+      "predicted_seconds_per_token": 0.010544657889442064,
+      "n_changed_vs_control": 246,
+      "changed_by_role": {
+        "in_proj_a": 29,
+        "in_proj_b": 29,
+        "in_proj_qkv": 30,
+        "in_proj_z": 30,
+        "k_proj": 10,
+        "out_proj": 1,
+        "q_proj": 10,
+        "shared_expert.down_proj": 17,
+        "shared_expert.gate_proj": 40,
+        "shared_expert.up_proj": 40,
+        "v_proj": 10
+      },
+      "role_histogram": {
+        "expert.down_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "expert.gate_up_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "in_proj_a": {
+          "n": 30,
+          "mean_bits": 6.6667
+        },
+        "in_proj_b": {
+          "n": 30,
+          "mean_bits": 6.6667
+        },
+        "in_proj_qkv": {
+          "n": 30,
+          "mean_bits": 5.3333
+        },
+        "in_proj_z": {
+          "n": 30,
+          "mean_bits": 5.3333
+        },
+        "k_proj": {
+          "n": 11,
+          "mean_bits": 6.5455
+        },
+        "o_proj": {
+          "n": 11,
+          "mean_bits": 5.0909
+        },
+        "out_proj": {
+          "n": 30,
+          "mean_bits": 4.0
+        },
+        "q_proj": {
+          "n": 11,
+          "mean_bits": 6.5455
+        },
+        "shared_expert.down_proj": {
+          "n": 41,
+          "mean_bits": 4.2927
+        },
+        "shared_expert.gate_proj": {
+          "n": 41,
+          "mean_bits": 5.1707
+        },
+        "shared_expert.up_proj": {
+          "n": 41,
+          "mean_bits": 5.1707
+        },
+        "unknown": {
+          "n": 2,
+          "mean_bits": 16.0
+        },
+        "v_proj": {
+          "n": 11,
+          "mean_bits": 6.5455
+        }
+      },
+      "dir": "/home/jason/prismaquant-bandwidth/ab/traffic_ab_arms/lambda_10"
+    }
+  ],
+  "caveats": [
+    "Predicted seconds/token come from a decode MICROBENCH, not from measured tok/s on a served artifact.",
+    "a(t) for routed experts is top_k/n_experts, the EXPECTATION under uniform routing; real routing is skewed, so hot experts are under-weighted and cold ones over-weighted.",
+    "Decode-only. Prefill is compute-bound and traverses ALL experts.",
+    "This reports where bits moved, not whether quality held. Per principle 3 nothing here promotes anything.",
+    "A lambda>0 arm UNDERSHOOTS the byte target on purpose (extra bytes now cost decode time), so `dloss_vs_control` mixes the objective change with a bit-count change. `dloss_vs_matched_bpp_control` is the fair comparison: the same bpp, byte-only."
+  ]
+}

@@ -1,0 +1,197 @@
+{
+  "schema": "prismaquant.decode_bandwidth_bench/1",
+  "lane": "compressed_tensors",
+  "hardware": "GB10",
+  "device_name": "NVIDIA GB10",
+  "torch": "2.11.0+cu130",
+  "host": "c0c9266abf32",
+  "l2_bytes": 25165824,
+  "pool_bytes_floor": 536870912,
+  "batch": 1,
+  "repeats": 5,
+  "iters": 50,
+  "shapes_source": "FALLBACK_SYNTHETIC_SHAPES",
+  "shapes": [
+    [
+      4096,
+      4096
+    ],
+    [
+      4096,
+      2048
+    ],
+    [
+      2048,
+      4096
+    ],
+    [
+      8192,
+      4096
+    ]
+  ],
+  "self_check": {
+    "peak_gbps": 273.0,
+    "min_fraction": 0.55,
+    "bf16_gbps": 167.381,
+    "passed": true,
+    "fraction_of_peak": 0.613
+  },
+  "by_format": {
+    "BF16": {
+      "kernel": "torch.nn.functional.linear[bf16]",
+      "gbps": 167.381,
+      "gbps_min_shape": 163.255,
+      "gbps_max_shape": 235.283,
+      "per_shape": [
+        {
+          "out_features": 4096,
+          "in_features": 4096,
+          "weight_bytes": 33554432,
+          "gbps_median": 166.673,
+          "gbps_min": 158.015,
+          "gbps_max": 167.134,
+          "gbps_stdev": 3.868,
+          "repeats": 5,
+          "kernel": "torch.nn.functional.linear[bf16]"
+        },
+        {
+          "out_features": 4096,
+          "in_features": 2048,
+          "weight_bytes": 16777216,
+          "gbps_median": 168.088,
+          "gbps_min": 167.848,
+          "gbps_max": 168.393,
+          "gbps_stdev": 0.222,
+          "repeats": 5,
+          "kernel": "torch.nn.functional.linear[bf16]"
+        },
+        {
+          "out_features": 2048,
+          "in_features": 4096,
+          "weight_bytes": 16777216,
+          "gbps_median": 163.255,
+          "gbps_min": 163.069,
+          "gbps_max": 163.548,
+          "gbps_stdev": 0.197,
+          "repeats": 5,
+          "kernel": "torch.nn.functional.linear[bf16]"
+        },
+        {
+          "out_features": 8192,
+          "in_features": 4096,
+          "weight_bytes": 67108864,
+          "gbps_median": 235.283,
+          "gbps_min": 228.655,
+          "gbps_max": 235.598,
+          "gbps_stdev": 3.274,
+          "repeats": 5,
+          "kernel": "torch.nn.functional.linear[bf16]"
+        }
+      ]
+    },
+    "FP8_DYNAMIC": {
+      "kernel": "vllm.cutlass_scaled_mm[w8a8_fp8]",
+      "gbps": 180.906,
+      "gbps_min_shape": 164.723,
+      "gbps_max_shape": 198.627,
+      "per_shape": [
+        {
+          "out_features": 4096,
+          "in_features": 4096,
+          "weight_bytes": 16777216,
+          "gbps_median": 185.544,
+          "gbps_min": 177.271,
+          "gbps_max": 190.35,
+          "gbps_stdev": 5.662,
+          "repeats": 5,
+          "kernel": "vllm.cutlass_scaled_mm[w8a8_fp8]"
+        },
+        {
+          "out_features": 4096,
+          "in_features": 2048,
+          "weight_bytes": 8388608,
+          "gbps_median": 176.268,
+          "gbps_min": 172.382,
+          "gbps_max": 176.972,
+          "gbps_stdev": 1.906,
+          "repeats": 5,
+          "kernel": "vllm.cutlass_scaled_mm[w8a8_fp8]"
+        },
+        {
+          "out_features": 2048,
+          "in_features": 4096,
+          "weight_bytes": 8388608,
+          "gbps_median": 164.723,
+          "gbps_min": 162.195,
+          "gbps_max": 165.701,
+          "gbps_stdev": 1.309,
+          "repeats": 5,
+          "kernel": "vllm.cutlass_scaled_mm[w8a8_fp8]"
+        },
+        {
+          "out_features": 8192,
+          "in_features": 4096,
+          "weight_bytes": 33554432,
+          "gbps_median": 198.627,
+          "gbps_min": 186.95,
+          "gbps_max": 200.066,
+          "gbps_stdev": 5.544,
+          "repeats": 5,
+          "kernel": "vllm.cutlass_scaled_mm[w8a8_fp8]"
+        }
+      ]
+    },
+    "NVFP4": {
+      "kernel": "vllm.cutlass_scaled_fp4_mm[nvfp4]",
+      "gbps": 134.99,
+      "gbps_min_shape": 113.599,
+      "gbps_max_shape": 176.479,
+      "per_shape": [
+        {
+          "out_features": 4096,
+          "in_features": 4096,
+          "weight_bytes": 9437184,
+          "gbps_median": 155.899,
+          "gbps_min": 151.023,
+          "gbps_max": 156.02,
+          "gbps_stdev": 2.178,
+          "repeats": 5,
+          "kernel": "vllm.cutlass_scaled_fp4_mm[nvfp4]"
+        },
+        {
+          "out_features": 4096,
+          "in_features": 2048,
+          "weight_bytes": 4718592,
+          "gbps_median": 113.599,
+          "gbps_min": 111.684,
+          "gbps_max": 113.918,
+          "gbps_stdev": 0.887,
+          "repeats": 5,
+          "kernel": "vllm.cutlass_scaled_fp4_mm[nvfp4]"
+        },
+        {
+          "out_features": 2048,
+          "in_features": 4096,
+          "weight_bytes": 4718592,
+          "gbps_median": 114.08,
+          "gbps_min": 111.902,
+          "gbps_max": 114.38,
+          "gbps_stdev": 1.032,
+          "repeats": 5,
+          "kernel": "vllm.cutlass_scaled_fp4_mm[nvfp4]"
+        },
+        {
+          "out_features": 8192,
+          "in_features": 4096,
+          "weight_bytes": 18874368,
+          "gbps_median": 176.479,
+          "gbps_min": 160.442,
+          "gbps_max": 181.653,
+          "gbps_stdev": 10.479,
+          "repeats": 5,
+          "kernel": "vllm.cutlass_scaled_fp4_mm[nvfp4]"
+        }
+      ]
+    }
+  }
+}
